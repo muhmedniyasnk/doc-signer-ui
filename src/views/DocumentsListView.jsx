@@ -1,5 +1,6 @@
-import React, { useState, useEffect } from 'react';
-import { Search, Filter, Eye, ChevronRight, Upload, FileText, CheckCircle2, AlertTriangle, AlertCircle, RefreshCw } from 'lucide-react';
+import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
+import { createPortal } from 'react-dom';
+import { Search, Filter, Eye, Pencil, MoreVertical, Trash2, Download, ChevronRight, Upload, FileText, CheckCircle2, AlertTriangle, AlertCircle, RefreshCw } from 'lucide-react';
 import { StatusBadge } from '../components/CommonUI';
 import { docService } from '../services/docService';
 import { useNavigate } from 'react-router-dom';
@@ -7,13 +8,41 @@ import UploadModal from '../components/UploadModal';
 
 const DocumentsListView = ({ currentUser }) => {
     const canCreate = ['Author', 'Admin'].includes(currentUser?.role);
+    const isAuthor = currentUser?.role === 'Author';
     const [documents, setDocuments] = useState([]);
     const [filteredDocs, setFilteredDocs] = useState([]);
     const [loading, setLoading] = useState(true);
     const [isModalOpen, setIsModalOpen] = useState(false);
     const [searchTerm, setSearchTerm] = useState('');
     const [activeTab, setActiveTab] = useState('all'); // all, pending, completed, archived
+    const [openMenuDocId, setOpenMenuDocId] = useState(null);
+    const [actionMenuAnchor, setActionMenuAnchor] = useState(null);
+    const actionMenuRef = useRef(null);
+    const [actionMenuPosition, setActionMenuPosition] = useState(null);
     const navigate = useNavigate();
+
+    const closeActionMenu = () => {
+        setOpenMenuDocId(null);
+        setActionMenuAnchor(null);
+        setActionMenuPosition(null);
+    };
+
+    const updateActionMenuPosition = () => {
+        const anchorRect = actionMenuAnchor?.getBoundingClientRect();
+        const menu = actionMenuRef.current;
+        if (!anchorRect || !menu) return;
+
+        const menuHeight = menu.offsetHeight;
+        const menuWidth = menu.offsetWidth;
+        const spaceBelow = window.innerHeight - anchorRect.bottom;
+        const top = spaceBelow >= menuHeight + 8 || anchorRect.top < menuHeight + 8
+            ? anchorRect.bottom + 4
+            : anchorRect.top - menuHeight - 4;
+        setActionMenuPosition({
+            top: Math.max(8, Math.min(top, window.innerHeight - menuHeight - 8)),
+            left: Math.max(8, Math.min(anchorRect.right - menuWidth, window.innerWidth - menuWidth - 8)),
+        });
+    };
 
     const fetchDocs = async () => {
         setLoading(true);
@@ -35,22 +64,165 @@ const DocumentsListView = ({ currentUser }) => {
         fetchDocs();
     }, []);
 
+    useEffect(() => {
+        if (openMenuDocId === null) return undefined;
+
+        const handlePointerDown = (event) => {
+            if (
+                !actionMenuAnchor?.contains(event.target) &&
+                !actionMenuRef.current?.contains(event.target)
+            ) {
+                closeActionMenu();
+            }
+        };
+        const handleKeyDown = (event) => {
+            if (event.key === 'Escape') closeActionMenu();
+        };
+
+        document.addEventListener('pointerdown', handlePointerDown);
+        document.addEventListener('keydown', handleKeyDown);
+        window.addEventListener('scroll', updateActionMenuPosition, true);
+        window.addEventListener('resize', updateActionMenuPosition);
+        return () => {
+            document.removeEventListener('pointerdown', handlePointerDown);
+            document.removeEventListener('keydown', handleKeyDown);
+            window.removeEventListener('scroll', updateActionMenuPosition, true);
+            window.removeEventListener('resize', updateActionMenuPosition);
+        };
+    }, [openMenuDocId, actionMenuAnchor]);
+
+    useLayoutEffect(() => {
+        if (openMenuDocId !== null) updateActionMenuPosition();
+    }, [openMenuDocId, actionMenuAnchor, documents]);
+
+    const canManageDraft = (doc) =>
+        isAuthor &&
+        doc.status === 'DRAFT' &&
+        String(doc.author_id) === String(currentUser.user_id);
+
+    const isCompleted = (doc) => doc.current_stage_id === 4 || doc.status === 'CLOSED';
+
+    const downloadDocument = async (doc) => {
+        closeActionMenu();
+        try {
+            await docService.downloadDocument(doc.doc_id);
+        } catch (err) {
+            console.error('Failed to download document', err);
+            window.alert(`Could not download "${doc.title}". ${err.message}`);
+        }
+    };
+
+    const deleteDraft = async (doc) => {
+        if (!window.confirm(`Delete "${doc.title}"? This action cannot be undone.`)) return;
+        try {
+            await docService.deleteDocument(doc.doc_id);
+            setOpenMenuDocId(null);
+            await fetchDocs();
+        } catch (err) {
+            console.error('Failed to delete document', err);
+            window.alert(`Could not delete "${doc.title}". ${err.message}`);
+        }
+    };
+
+    const renderActionMenu = (doc) => (
+        <div className="relative inline-block text-left" onClick={(event) => event.stopPropagation()}>
+            <button
+                type="button"
+                aria-label={`Actions for ${doc.title}`}
+                aria-haspopup="menu"
+                aria-expanded={openMenuDocId === doc.doc_id}
+                onClick={(event) => {
+                    if (openMenuDocId === doc.doc_id) {
+                        closeActionMenu();
+                    } else {
+                        setActionMenuPosition(null);
+                        setActionMenuAnchor(event.currentTarget);
+                        setOpenMenuDocId(doc.doc_id);
+                    }
+                }}
+                className="p-2 rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-800 transition-colors"
+            >
+                <MoreVertical size={18} />
+            </button>
+            {openMenuDocId === doc.doc_id && createPortal(
+                <div
+                    ref={actionMenuRef}
+                    role="menu"
+                    className="fixed z-50 w-40 rounded-lg border border-slate-200 bg-white py-1 shadow-lg"
+                    style={actionMenuPosition || { top: 0, left: 0, visibility: 'hidden' }}
+                    onClick={(event) => event.stopPropagation()}
+                >
+                    <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                            closeActionMenu();
+                            navigate(`/documents/${doc.doc_id}`);
+                        }}
+                        className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50"
+                    >
+                        <Eye size={14} /> View
+                    </button>
+                    {isCompleted(doc) && (
+                        <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => downloadDocument(doc)}
+                            className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50"
+                        >
+                            <Download size={14} /> Download
+                        </button>
+                    )}
+                    {canManageDraft(doc) && (
+                        <>
+                            <button
+                                type="button"
+                                role="menuitem"
+                                onClick={() => {
+                                    closeActionMenu();
+                                    navigate(`/documents/${doc.doc_id}`);
+                                }}
+                                className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50"
+                            >
+                                <Pencil size={14} /> Edit
+                            </button>
+                            <button
+                                type="button"
+                                role="menuitem"
+                                onClick={() => deleteDraft(doc)}
+                                className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs font-medium text-red-600 hover:bg-red-50"
+                            >
+                                <Trash2 size={14} /> Delete
+                            </button>
+                        </>
+                    )}
+                </div>,
+                document.body
+            )}
+        </div>
+    );
+
     // Filter documents based on Search and Tab
     useEffect(() => {
         let docs = [...documents];
 
         // Apply Tab Filter
         if (activeTab === 'pending') {
-            // Pending Action: 
-            // - If user is Author: Draft (Stage 1) or returned
-            // - If user is Reviewer: Stage 2
-            // - If user is Approver: Stage 3
+            // Pending means submitted and waiting at a signer stage, not a saved draft.
             docs = docs.filter(d => {
-                if (currentUser.role === 'Author') return d.current_stage_id === 1 || d.status === 'RETURNED_FOR_FIX';
+                if (currentUser.role === 'Author') {
+                    return (d.current_stage_id === 2 || d.current_stage_id === 3) &&
+                        String(d.author_id) === String(currentUser.user_id);
+                }
                 if (currentUser.role === 'Reviewer') return d.current_stage_id === 2;
                 if (currentUser.role === 'Approver') return d.current_stage_id === 3;
-                return d.current_stage_id < 4; // Admin sees all active
+                return d.current_stage_id === 2 || d.current_stage_id === 3;
             });
+        } else if (activeTab === 'drafts') {
+            docs = docs.filter(d =>
+                d.status === 'DRAFT' &&
+                String(d.author_id) === String(currentUser.user_id)
+            );
         } else if (activeTab === 'completed') {
             docs = docs.filter(d => d.current_stage_id === 4 || d.status === 'CLOSED');
         } else if (activeTab === 'archived') {
@@ -113,6 +285,7 @@ const DocumentsListView = ({ currentUser }) => {
                     <div className="flex border-b border-slate-100 gap-6 overflow-x-auto whitespace-nowrap scrollbar-none">
                         {[
                             { id: 'all', label: 'All Documents' },
+                            ...(isAuthor ? [{ id: 'drafts', label: 'Drafts' }] : []),
                             { id: 'pending', label: 'Pending Action' },
                             { id: 'completed', label: 'Completed' },
                             { id: 'archived', label: 'Archived' }
@@ -168,7 +341,7 @@ const DocumentsListView = ({ currentUser }) => {
                                         <th className="px-6 py-4">Workflow Stage</th>
                                         <th className="px-6 py-4">Registry Status</th>
                                         <th className="px-6 py-4">Department & Holder</th>
-                                        <th className="px-6 py-4 text-right">Action Gate</th>
+                                        <th className="px-6 py-4 text-right">Actions</th>
                                     </tr>
                                 </thead>
                                 <tbody className="divide-y divide-slate-100">
@@ -176,13 +349,6 @@ const DocumentsListView = ({ currentUser }) => {
                                         const stageLabels = ['Prepare', 'Review', 'Approval', 'Sealed'];
                                         const currentStageLabel = stageLabels[doc.current_stage_id - 1] || 'Draft';
                                         
-                                        // Dynamic action text
-                                        let actionText = 'View Details';
-                                        if (doc.status === 'DRAFT') actionText = 'Edit Draft';
-                                        else if (doc.status === 'CLOSED') actionText = 'Download PDF';
-                                        else if (doc.current_stage_id === 2 && currentUser.role === 'Reviewer') actionText = 'Sign & Forward';
-                                        else if (doc.current_stage_id === 3 && currentUser.role === 'Approver') actionText = 'Approve & Seal';
-
                                         return (
                                             <tr key={doc.doc_id} className="hover:bg-slate-50/20 transition-all group">
                                                 <td className="px-6 py-4.5">
@@ -227,12 +393,7 @@ const DocumentsListView = ({ currentUser }) => {
                                                     </div>
                                                 </td>
                                                 <td className="px-6 py-4.5 text-right">
-                                                    <button
-                                                        onClick={() => navigate(`/documents/${doc.doc_id}`)}
-                                                        className="text-primary hover:text-primary/80 font-bold text-xs tracking-tight transition-colors uppercase"
-                                                    >
-                                                        {actionText}
-                                                    </button>
+                                                    {renderActionMenu(doc)}
                                                 </td>
                                             </tr>
                                         );
@@ -255,7 +416,7 @@ const DocumentsListView = ({ currentUser }) => {
                                     onClick={() => navigate(`/documents/${doc.doc_id}`)}
                                     className="bg-white p-5 rounded-xl border border-slate-100 shadow-sm space-y-4 hover:border-slate-200 transition-all cursor-pointer"
                                 >
-                                    <div className="flex justify-between items-start">
+                                    <div className="flex justify-between items-start gap-3">
                                         <div>
                                             <h3 className="font-bold text-slate-800 text-sm truncate max-w-[200px]">{doc.title}</h3>
                                             <div className="flex items-center gap-1.5 mt-1 font-mono text-[9px] text-slate-400">
@@ -263,7 +424,10 @@ const DocumentsListView = ({ currentUser }) => {
                                                 <span>ID: {doc.doc_id}</span>
                                             </div>
                                         </div>
-                                        <StatusBadge status={doc.status} />
+                                        <div className="flex items-center gap-2">
+                                            <StatusBadge status={doc.status} />
+                                            {renderActionMenu(doc)}
+                                        </div>
                                     </div>
                                     <div className="grid grid-cols-2 gap-4 text-[10px] border-t border-slate-50 pt-3">
                                         <div>

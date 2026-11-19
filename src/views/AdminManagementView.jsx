@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import {
-    Users, Building2, ShieldCheck, Mail, Trash2, Edit3, Search, PlusCircle, Settings, CheckCircle2, AlertCircle, RefreshCw
+    Users, Building2, ShieldCheck, Mail, Trash2, Edit3, Search, PlusCircle, Settings, RefreshCw
 } from 'lucide-react';
 import { docService } from '../services/docService';
 
@@ -8,8 +8,28 @@ const AdminManagementView = () => {
     const [activeTab, setActiveTab] = useState('config'); // config, users, departments
     const [users, setUsers] = useState([]);
     const [departments, setDepartments] = useState([]);
+    const [roles, setRoles] = useState([]);
     const [loading, setLoading] = useState(true);
     const [searchTerm, setSearchTerm] = useState('');
+    const [editingUser, setEditingUser] = useState(null);
+    const [isCreateUserOpen, setIsCreateUserOpen] = useState(false);
+    const [createForm, setCreateForm] = useState({
+        full_name: '',
+        email: '',
+        password: '',
+        dept_id: '',
+        role_ids: [],
+    });
+    const [creatingUser, setCreatingUser] = useState(false);
+    const [createError, setCreateError] = useState('');
+    const [editForm, setEditForm] = useState({
+        dept_id: '',
+        role_ids: [],
+    });
+    const [savingUser, setSavingUser] = useState(false);
+    const [editError, setEditError] = useState('');
+    const [deletingUserId, setDeletingUserId] = useState(null);
+    const [userActionError, setUserActionError] = useState('');
     
     // Config states
     const [emailNotif, setEmailNotif] = useState(true);
@@ -20,12 +40,14 @@ const AdminManagementView = () => {
     const fetchAdminData = async () => {
         setLoading(true);
         try {
-            const [u, d] = await Promise.all([
+            const [u, d, r] = await Promise.all([
                 docService.getUsers(),
-                docService.getDepartments()
+                docService.getDepartments(),
+                docService.getRoles(),
             ]);
             setUsers(u);
             setDepartments(d);
+            setRoles(r);
         } catch (err) {
             console.error("Failed to fetch admin data", err);
         } finally {
@@ -40,6 +62,162 @@ const AdminManagementView = () => {
     const handleSaveConfig = () => {
         alert(`System configuration changes authorized. Change record logged in Audit Ledger with note: "${auditNotes || 'System parameter update'}"`);
         setAuditNotes('');
+    };
+
+    const handleCreateUser = async (event) => {
+        event.preventDefault();
+        const userData = {
+            full_name: createForm.full_name.trim(),
+            email: createForm.email.trim(),
+            password: createForm.password,
+            dept_id: Number(createForm.dept_id),
+            role_ids: createForm.role_ids.map(Number),
+        };
+        if (!userData.full_name || !userData.email || !userData.password ||
+            !createForm.dept_id || !Number.isInteger(userData.dept_id) ||
+            userData.role_ids.length === 0 || !userData.role_ids.every(Number.isInteger)) {
+            setCreateError('Complete all fields and select at least one role before creating the account.');
+            return;
+        }
+
+        setCreatingUser(true);
+        setCreateError('');
+        try {
+            await docService.createUser(userData);
+            setCreateForm({ full_name: '', email: '', password: '', dept_id: '', role_ids: [] });
+            setIsCreateUserOpen(false);
+            try {
+                const refreshedUsers = await docService.getUsers();
+                setUsers(refreshedUsers);
+            } catch (refreshError) {
+                console.error('User was created, but the directory could not be refreshed:', refreshError);
+                setUserActionError(`Account created, but the directory could not refresh. ${refreshError.message}`);
+            }
+        } catch (error) {
+            console.error('Failed to create user:', error);
+            setCreateError(error.message || 'Could not create this account.');
+        } finally {
+            setCreatingUser(false);
+        }
+    };
+
+    const handleEditUser = (user) => {
+        if (String(user.role || '').toLowerCase() === 'admin') return;
+        const assignedRoles = Array.isArray(user.role_ids)
+            ? user.role_ids
+            : Array.isArray(user.roles)
+                ? user.roles
+                : user.role_id != null
+                    ? [user.role_id]
+                    : String(user.role || '').split(',').map((roleName) => roleName.trim()).filter(Boolean);
+        const roleIds = assignedRoles
+            .map((assignedRole) => {
+                if (assignedRole && typeof assignedRole === 'object') {
+                    const matchingRole = roles.find((role) =>
+                        (role.name || role.role_name || role.role) ===
+                        (assignedRole.name || assignedRole.role_name || assignedRole.role)
+                    );
+                    return assignedRole.role_id ?? assignedRole.id ??
+                        matchingRole?.role_id ?? matchingRole?.id;
+                }
+                const matchingRole = roles.find((role) =>
+                    (role.name || role.role_name || role.role) === assignedRole
+                );
+                return matchingRole ? matchingRole.role_id ?? matchingRole.id : assignedRole;
+            })
+            .filter((roleId) => roleId !== '' && roleId != null)
+            .map(String);
+        setEditingUser(user);
+        setEditForm({
+            dept_id: user.dept_id ?? departments.find((department) =>
+                department.name === user.department
+            )?.dept_id ?? '',
+            role_ids: roleIds,
+        });
+        setEditError('');
+    };
+
+    const handleSaveUser = async (event) => {
+        event.preventDefault();
+        if (!editingUser) return;
+
+        const selectedDepartment = departments.find((department) =>
+            String(department.dept_id) === String(editForm.dept_id)
+        );
+        const roleIds = editForm.role_ids.map(Number);
+        const selectedRoles = roles.filter((role) =>
+            editForm.role_ids.includes(String(role.role_id ?? role.id))
+        );
+        const selectedRoleNames = selectedRoles.map((role) =>
+            role.name || role.role_name || role.role
+        );
+        const userData = {
+            full_name: editingUser.full_name,
+            email: editingUser.email,
+            dept_id: Number(editForm.dept_id),
+        };
+        if (!Number.isInteger(userData.dept_id) || roleIds.length === 0 ||
+            !roleIds.every(Number.isInteger)) {
+            setEditError('Select a department and at least one workflow role.');
+            return;
+        }
+
+        setSavingUser(true);
+        setEditError('');
+        try {
+            await docService.updateUser(editingUser.user_id, userData);
+            try {
+                await docService.updateUserRoles(editingUser.user_id, roleIds);
+            } catch (rolesError) {
+                console.error('User details were updated, but roles could not be updated:', rolesError);
+                let message = `User details were saved, but roles could not be updated. ${rolesError.message}`;
+                try {
+                    setUsers(await docService.getUsers());
+                } catch (refreshError) {
+                    console.error('The directory could not be refreshed after the partial update:', refreshError);
+                    message += ` The directory could not refresh. ${refreshError.message}`;
+                }
+                setEditError(message);
+                return;
+            }
+            setUsers((currentUsers) => currentUsers.map((user) =>
+                user.user_id === editingUser.user_id
+                    ? {
+                        ...user,
+                        full_name: userData.full_name,
+                        email: userData.email,
+                        dept_id: userData.dept_id,
+                        department: selectedDepartment?.name || user.department,
+                        role_ids: roleIds,
+                        role_id: roleIds[0],
+                        role: selectedRoleNames.join(', '),
+                    }
+                    : user
+            ));
+            setEditingUser(null);
+        } catch (error) {
+            console.error('Failed to update user:', error);
+            setEditError(error.message || 'Could not update this account.');
+        } finally {
+            setSavingUser(false);
+        }
+    };
+
+    const handleDeleteUser = async (user) => {
+        if (String(user.role || '').toLowerCase() === 'admin') return;
+        if (!window.confirm(`Delete ${user.full_name}'s account? This cannot be undone.`)) return;
+
+        setDeletingUserId(user.user_id);
+        setUserActionError('');
+        try {
+            await docService.deleteUser(user.user_id);
+            setUsers((currentUsers) => currentUsers.filter((item) => item.user_id !== user.user_id));
+        } catch (error) {
+            console.error('Failed to delete user:', error);
+            setUserActionError(error.message || 'Could not delete this account.');
+        } finally {
+            setDeletingUserId(null);
+        }
     };
 
     if (loading) return (
@@ -61,6 +239,10 @@ const AdminManagementView = () => {
     const filteredDepts = departments.filter(d => 
         d.name.toLowerCase().includes(searchTerm.toLowerCase())
     );
+
+    const selectedRoleNames = roles
+        .filter((role) => createForm.role_ids.includes(String(role.role_id ?? role.id)))
+        .map((role) => role.name || role.role_name || role.role);
 
     const TabButton = ({ id, label, icon: Icon }) => (
         <button
@@ -104,8 +286,15 @@ const AdminManagementView = () => {
                     >
                         <RefreshCw size={16} />
                     </button>
-                    <button className="bg-primary hover:bg-primary/95 text-white px-5 py-2.5 rounded-lg text-sm font-bold flex items-center gap-2 transition-all shadow-sm hover:shadow-md active:scale-95">
-                        <PlusCircle size={18} /> Create Account
+                    <button
+                        type="button"
+                        onClick={() => {
+                            setCreateError('');
+                            setIsCreateUserOpen(true);
+                        }}
+                        className="bg-primary hover:bg-primary/95 text-white px-5 py-2.5 rounded-lg text-sm font-bold flex items-center gap-2 transition-all shadow-sm hover:shadow-md active:scale-95"
+                    >
+                        <PlusCircle size={18} /> Create User
                     </button>
                 </div>
             </header>
@@ -219,12 +408,17 @@ const AdminManagementView = () => {
                             </div>
                         </div>
                         <div className="overflow-x-auto">
+                            {userActionError && (
+                                <p role="alert" className="border-b border-ruby/10 bg-ruby/5 px-6 py-3 text-xs font-medium text-ruby">
+                                    {userActionError}
+                                </p>
+                            )}
                             <table className="w-full text-left border-collapse">
                                 <thead>
                                     <tr className="bg-slate-50/20 text-slate-400 font-bold uppercase tracking-wider text-[9px] border-b border-slate-100">
                                         <th className="px-6 py-3.5">Name & Email</th>
                                         <th className="px-6 py-3.5">Department</th>
-                                        <th className="px-6 py-3.5">Workflow Role</th>
+                                        <th className="px-6 py-3.5">Workflow Roles</th>
                                         <th className="px-6 py-3.5 text-right">Actions</th>
                                     </tr>
                                 </thead>
@@ -258,10 +452,29 @@ const AdminManagementView = () => {
                                             </td>
                                             <td className="px-6 py-3.5 text-right">
                                                 <div className="flex justify-end gap-1 opacity-20 group-hover:opacity-100 transition-opacity">
-                                                    <button className="p-1.5 hover:bg-slate-100 rounded text-slate-500 hover:text-primary transition-all">
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleEditUser(user)}
+                                                        aria-label={`Edit ${user.full_name}`}
+                                                        title={String(user.role || '').toLowerCase() === 'admin'
+                                                            ? 'Admin accounts cannot be edited here'
+                                                            : `Edit ${user.full_name}`}
+                                                        disabled={String(user.role || '').toLowerCase() === 'admin'}
+                                                        className="p-1.5 hover:bg-slate-100 rounded text-slate-500 hover:text-primary transition-all disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-slate-500"
+                                                    >
                                                         <Edit3 size={14} />
                                                     </button>
-                                                    <button className="p-1.5 hover:bg-slate-100 rounded text-slate-500 hover:text-ruby transition-all">
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleDeleteUser(user)}
+                                                        aria-label={`Delete ${user.full_name}`}
+                                                        title={String(user.role || '').toLowerCase() === 'admin'
+                                                            ? 'Admin accounts cannot be deleted here'
+                                                            : `Delete ${user.full_name}`}
+                                                        disabled={String(user.role || '').toLowerCase() === 'admin' ||
+                                                            deletingUserId === user.user_id}
+                                                        className="p-1.5 hover:bg-slate-100 rounded text-slate-500 hover:text-ruby transition-all disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-slate-500"
+                                                    >
                                                         <Trash2 size={14} />
                                                     </button>
                                                 </div>
@@ -339,6 +552,263 @@ const AdminManagementView = () => {
                     </div>
                 )}
             </div>
+
+            {editingUser && (
+                <div
+                    className="fixed inset-0 z-30 flex items-center justify-center bg-slate-900/40 p-4"
+                    onMouseDown={(event) => {
+                        if (event.target === event.currentTarget && !savingUser) setEditingUser(null);
+                    }}
+                >
+                    <form
+                        onSubmit={handleSaveUser}
+                        className="w-full max-w-md rounded-xl bg-white p-6 shadow-xl"
+                        aria-labelledby="edit-user-title"
+                    >
+                        <h2 id="edit-user-title" className="text-lg font-bold text-slate-800">
+                            Edit account
+                        </h2>
+                        <p className="mt-1 text-xs text-slate-500">
+                            Update this user&apos;s department and workflow roles.
+                        </p>
+                        <div className="mt-5 space-y-4">
+                            <label className="block space-y-1.5">
+                                <span className="text-xs font-semibold text-slate-600">Department</span>
+                                <select
+                                    required
+                                    value={editForm.dept_id}
+                                    onChange={(event) => setEditForm({ ...editForm, dept_id: event.target.value })}
+                                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/10"
+                                >
+                                    <option value="" disabled>Select a department</option>
+                                    {departments.map((department) => (
+                                        <option key={department.dept_id} value={department.dept_id}>
+                                            {department.name}
+                                        </option>
+                                    ))}
+                                </select>
+                            </label>
+                            <fieldset className="space-y-2">
+                                <legend className="text-xs font-semibold text-slate-600">
+                                    Workflow roles
+                                </legend>
+                                <details className="group relative">
+                                    <summary
+                                        aria-label="Select workflow roles"
+                                        className="flex cursor-pointer list-none items-center justify-between rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-700 marker:hidden focus:outline-none focus:ring-2 focus:ring-primary/10 [&::-webkit-details-marker]:hidden"
+                                    >
+                                        <span className={`min-w-0 flex-1 truncate ${editForm.role_ids.length ? '' : 'text-slate-400'}`}>
+                                            {editForm.role_ids.length
+                                                ? roles
+                                                    .filter((role) => editForm.role_ids.includes(String(role.role_id ?? role.id)))
+                                                    .map((role) => role.name || role.role_name || role.role)
+                                                    .join(', ')
+                                                : roles.length ? 'Select one or more roles' : 'No roles available'}
+                                        </span>
+                                        <span aria-hidden="true" className="ml-2 text-xs text-slate-400 group-open:rotate-180">▼</span>
+                                    </summary>
+                                    {roles.length > 0 && (
+                                        <div className="absolute z-10 mt-1 max-h-40 w-full space-y-1 overflow-y-auto rounded-lg border border-slate-200 bg-white p-2 shadow-lg">
+                                            {roles.map((role) => {
+                                                const roleId = String(role.role_id ?? role.id);
+
+                                                return (
+                                                    <label
+                                                        key={roleId}
+                                                        className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-sm text-slate-700 hover:bg-slate-50"
+                                                    >
+                                                        <input
+                                                            type="checkbox"
+                                                            value={roleId}
+                                                            checked={editForm.role_ids.includes(roleId)}
+                                                            onChange={(event) => {
+                                                                const selectedId = event.target.value;
+                                                                setEditForm((currentForm) => ({
+                                                                    ...currentForm,
+                                                                    role_ids: event.target.checked
+                                                                        ? [...currentForm.role_ids, selectedId]
+                                                                        : currentForm.role_ids.filter((id) => id !== selectedId),
+                                                                }));
+                                                            }}
+                                                            className="h-4 w-4 rounded border-slate-300 text-primary focus:ring-primary/20"
+                                                        />
+                                                        <span>{role.name || role.role_name || role.role}</span>
+                                                    </label>
+                                                );
+                                            })}
+                                        </div>
+                                    )}
+                                </details>
+                            </fieldset>
+                        </div>
+                        {editError && (
+                            <p role="alert" className="mt-4 rounded-lg bg-ruby/5 px-3 py-2 text-xs font-medium text-ruby">
+                                {editError}
+                            </p>
+                        )}
+                        <div className="mt-6 flex justify-end gap-2">
+                            <button
+                                type="button"
+                                disabled={savingUser}
+                                onClick={() => setEditingUser(null)}
+                                className="rounded-lg border border-slate-200 px-4 py-2 text-xs font-bold text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+                            >
+                                Cancel
+                            </button>
+                            <button
+                                type="submit"
+                                disabled={savingUser}
+                                className="rounded-lg bg-primary px-4 py-2 text-xs font-bold text-white hover:bg-primary/95 disabled:cursor-not-allowed disabled:opacity-60"
+                            >
+                                {savingUser ? 'Saving...' : 'Save changes'}
+                            </button>
+                        </div>
+                    </form>
+                </div>
+            )}
+
+            {isCreateUserOpen && (
+                <div
+                    className="fixed inset-0 z-30 flex items-start justify-center overflow-y-auto bg-slate-900/40 p-3 sm:p-4"
+                    onMouseDown={(event) => {
+                        if (event.target === event.currentTarget && !creatingUser) setIsCreateUserOpen(false);
+                    }}
+                >
+                    <form
+                        onSubmit={handleCreateUser}
+                        className="my-3 w-full max-w-md rounded-xl bg-white p-4 shadow-xl sm:my-4 sm:p-6"
+                        aria-labelledby="create-user-title"
+                    >
+                        <h2 id="create-user-title" className="text-lg font-bold text-slate-800">
+                            Create account
+                        </h2>
+                        <p className="mt-1 text-xs text-slate-500">
+                            Add a user to the directory and assign their department and one or more workflow roles.
+                        </p>
+                        <div className="mt-5 space-y-4">
+                            <label className="block space-y-1.5">
+                                <span className="text-xs font-semibold text-slate-600">Full name</span>
+                                <input
+                                    autoFocus
+                                    required
+                                    value={createForm.full_name}
+                                    onChange={(event) => setCreateForm({ ...createForm, full_name: event.target.value })}
+                                    className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/10"
+                                />
+                            </label>
+                            <label className="block space-y-1.5">
+                                <span className="text-xs font-semibold text-slate-600">Email</span>
+                                <input
+                                    type="email"
+                                    required
+                                    value={createForm.email}
+                                    onChange={(event) => setCreateForm({ ...createForm, email: event.target.value })}
+                                    className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/10"
+                                />
+                            </label>
+                            <label className="block space-y-1.5">
+                                <span className="text-xs font-semibold text-slate-600">Password</span>
+                                <input
+                                    type="password"
+                                    required
+                                    autoComplete="new-password"
+                                    value={createForm.password}
+                                    onChange={(event) => setCreateForm({ ...createForm, password: event.target.value })}
+                                    className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/10"
+                                />
+                            </label>
+                            <label className="block space-y-1.5">
+                                <span className="text-xs font-semibold text-slate-600">Department</span>
+                                <select
+                                    required
+                                    value={createForm.dept_id}
+                                    onChange={(event) => setCreateForm({ ...createForm, dept_id: event.target.value })}
+                                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/10"
+                                >
+                                    <option value="" disabled>Select a department</option>
+                                    {departments.map((department) => (
+                                        <option key={department.dept_id} value={department.dept_id}>
+                                            {department.name}
+                                        </option>
+                                    ))}
+                                </select>
+                            </label>
+                            <fieldset className="space-y-2">
+                                <legend className="text-xs font-semibold text-slate-600">
+                                    Workflow roles
+                                </legend>
+                                <details className="group relative">
+                                    <summary
+                                        aria-label="Select workflow roles"
+                                        className="flex cursor-pointer list-none items-center justify-between rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-700 marker:hidden focus:outline-none focus:ring-2 focus:ring-primary/10 [&::-webkit-details-marker]:hidden"
+                                    >
+                                        <span className={`min-w-0 flex-1 truncate ${selectedRoleNames.length ? '' : 'text-slate-400'}`}>
+                                            {selectedRoleNames.length
+                                                ? selectedRoleNames.join(', ')
+                                                : roles.length ? 'Select one or more roles' : 'No roles available'}
+                                        </span>
+                                        <span aria-hidden="true" className="ml-2 text-xs text-slate-400 group-open:rotate-180">▼</span>
+                                    </summary>
+                                    {roles.length > 0 && (
+                                        <div className="absolute z-10 mt-1 max-h-40 w-full space-y-1 overflow-y-auto rounded-lg border border-slate-200 bg-white p-2 shadow-lg">
+                                            {roles.map((role) => {
+                                                const roleId = role.role_id ?? role.id;
+                                                const roleName = role.name || role.role_name || role.role;
+
+                                                return (
+                                                    <label
+                                                        key={roleId}
+                                                        className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-sm text-slate-700 hover:bg-slate-50"
+                                                    >
+                                                        <input
+                                                            type="checkbox"
+                                                            value={roleId}
+                                                            checked={createForm.role_ids.includes(String(roleId))}
+                                                            onChange={(event) => {
+                                                                const selectedId = event.target.value;
+                                                                setCreateForm((currentForm) => ({
+                                                                    ...currentForm,
+                                                                    role_ids: event.target.checked
+                                                                        ? [...currentForm.role_ids, selectedId]
+                                                                        : currentForm.role_ids.filter((id) => id !== selectedId),
+                                                                }));
+                                                            }}
+                                                            className="h-4 w-4 rounded border-slate-300 text-primary focus:ring-primary/20"
+                                                        />
+                                                        <span>{roleName}</span>
+                                                    </label>
+                                                );
+                                            })}
+                                        </div>
+                                    )}
+                                </details>
+                            </fieldset>
+                        </div>
+                        {createError && (
+                            <p role="alert" className="mt-4 rounded-lg bg-ruby/5 px-3 py-2 text-xs font-medium text-ruby">
+                                {createError}
+                            </p>
+                        )}
+                        <div className="mt-6 flex justify-end gap-2">
+                            <button
+                                type="button"
+                                disabled={creatingUser}
+                                onClick={() => setIsCreateUserOpen(false)}
+                                className="rounded-lg border border-slate-200 px-4 py-2 text-xs font-bold text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+                            >
+                                Cancel
+                            </button>
+                            <button
+                                type="submit"
+                                disabled={creatingUser}
+                                className="rounded-lg bg-primary px-4 py-2 text-xs font-bold text-white hover:bg-primary/95 disabled:cursor-not-allowed disabled:opacity-60"
+                            >
+                                {creatingUser ? 'Creating...' : 'Create account'}
+                            </button>
+                        </div>
+                    </form>
+                </div>
+            )}
         </div>
     );
 };

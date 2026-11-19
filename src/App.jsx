@@ -1,12 +1,13 @@
 import React, { useState } from 'react';
 import { BrowserRouter as Router, Routes, Route, Link, useLocation } from 'react-router-dom';
 import {
-    LayoutDashboard, FileText, Settings, History, User, LogOut, Shield, ChevronDown, Edit3
+    LayoutDashboard, FileText, Settings, History, User, LogOut, Shield, ChevronDown, Edit3, Home
 } from 'lucide-react';
 import { clsx } from 'clsx';
 import { twMerge } from 'tailwind-merge';
 
 import LoginView from './views/LoginView';
+import HomeView from './views/HomeView';
 import DashboardView from './views/DashboardView';
 import DocumentsListView from './views/DocumentsListView';
 import DocumentReviewView from './views/DocumentReviewView';
@@ -17,10 +18,10 @@ function cn(...inputs) { return twMerge(clsx(inputs)); }
 
 // Role-permission map (mirrors DB)
 const ROLE_NAV = {
-    Author:   ['documents'],
-    Reviewer: ['documents'],
-    Approver: ['documents', 'dashboard'],
-    Admin:    ['dashboard', 'documents', 'audit-log', 'admin'],
+    Author:   ['home', 'documents'],
+    Reviewer: ['home', 'documents'],
+    Approver: ['home', 'documents', 'dashboard'],
+    Admin:    ['home', 'documents', 'dashboard', 'audit-log', 'admin'],
 };
 
 const ROLE_BADGE = {
@@ -31,8 +32,9 @@ const ROLE_BADGE = {
 };
 
 const ALL_NAV = [
-    { id: 'dashboard',   title: 'Executive Summary',  icon: LayoutDashboard, path: '/'         },
+    { id: 'home',        title: 'Home',               icon: Home,            path: '/'         },
     { id: 'documents',   title: 'My Documents',       icon: FileText,        path: '/documents' },
+    { id: 'dashboard',   title: 'Executive Summary',  icon: LayoutDashboard, path: '/dashboard' },
     { id: 'audit-log',   title: 'Audit Log',          icon: History,         path: '/audit-log' },
     { id: 'admin',       title: 'System Management',  icon: Settings,        path: '/admin'     },
 ];
@@ -44,7 +46,7 @@ const Sidebar = ({ currentUser, onLogout }) => {
     const badge = ROLE_BADGE[currentUser?.role] || ROLE_BADGE.Author;
 
     // Hide sidebar on review screen
-    if (location.pathname.match(/^\/documents\/\d+$/)) return null;
+    if (location.pathname.match(/^\/documents\/[^/]+$/)) return null;
 
     return (
         <aside className="w-64 bg-white border-r border-slate-200 h-screen sticky top-0 flex flex-col z-20 shrink-0 select-none">
@@ -129,12 +131,11 @@ const App = () => {
                 <Sidebar currentUser={currentUser} onLogout={handleLogout} />
                 <div className="flex-1 flex flex-col min-w-0">
                     <Routes>
-                        {/* Role-guarded routes */}
+                        {/* Home dashboard for every role */}
+                        <Route path="/" element={<HomeView currentUser={currentUser} />} />
+
                         {(currentUser.role === 'Admin' || currentUser.role === 'Approver') && (
-                            <Route path="/" element={<DashboardView />} />
-                        )}
-                        {currentUser.role !== 'Admin' && currentUser.role !== 'Approver' && (
-                            <Route path="/" element={<DocumentsListView currentUser={currentUser} />} />
+                            <Route path="/dashboard" element={<DashboardView />} />
                         )}
 
                         <Route path="/documents" element={<DocumentsListView currentUser={currentUser} />} />

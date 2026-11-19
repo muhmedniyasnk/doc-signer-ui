@@ -1,13 +1,16 @@
 import React, { useState, useEffect } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
-import { ChevronLeft, ChevronRight, CheckCircle2, RotateCcw, MessageSquare, Download, Hash, ShieldCheck, FileText, MousePointer2, AlertCircle, Eye, History, HelpCircle } from 'lucide-react';
+import { useParams, useNavigate, useLocation } from 'react-router-dom';
+import { ChevronLeft, ChevronRight, CheckCircle2, RotateCcw, MessageSquare, Download, Hash, ShieldCheck, FileText, MousePointer2, AlertCircle, Eye, History, HelpCircle, X } from 'lucide-react';
 import { StageProgressBar, StatusBadge, cn } from '../components/CommonUI';
 import { docService } from '../services/docService';
 import SignaturePad from '../components/SignaturePad';
+import ReviewDocumentPage from '../components/ReviewDocumentPage';
+import { SIGNER_COLORS } from '../utils/signerColors';
 
 const DocumentReviewView = () => {
     const { id } = useParams();
     const navigate = useNavigate();
+    const location = useLocation();
     const [doc, setDoc] = useState(null);
     const [loading, setLoading] = useState(true);
     const [comments, setComments] = useState('');
@@ -16,19 +19,26 @@ const DocumentReviewView = () => {
     const [isSigning, setIsSigning] = useState(false);
     const [currentSignature, setCurrentSignature] = useState(null);
     const [signers, setSigners] = useState([]);
-    const [isSetupMode, setIsSetupMode] = useState(false);
     const [activeSigner, setActiveSigner] = useState(null);
+    const [dragOverPage, setDragOverPage] = useState(null);
     const [leftPanelCollapsed, setLeftPanelCollapsed] = useState(false);
     const [rightPanelCollapsed, setRightPanelCollapsed] = useState(false);
     const [showTrail, setShowTrail] = useState(false);
     const [showOriginalPreview, setShowOriginalPreview] = useState(false);
     const [previewUrl, setPreviewUrl] = useState(null);
     const [hideSignatureManifest, setHideSignatureManifest] = useState(false);
+    const [source, setSource] = useState({ status: 'idle', file: null, error: null });
+    const [isLocalDraft, setIsLocalDraft] = useState(false);
+    const [isPublishing, setIsPublishing] = useState(false);
+    const [isSavingDraft, setIsSavingDraft] = useState(false);
+    const notificationDemo = location.state?.notificationDemo;
+    const publishSuccess = location.state?.publishSuccess;
 
     const currentUserId = localStorage.getItem('sim_user_id');
     const currentUserRole = localStorage.getItem('sim_user_role');
-    const isAuthor = doc && parseInt(currentUserId) === doc.author_id;
+    const isAuthor = doc && String(currentUserId) === String(doc.author_id);
     const isAdmin = currentUserRole === 'Admin';
+    const isSetupMode = doc?.current_stage_id === 1 && isAuthor;
     
     // Determine current user's role in this document (if any)
     const currentUserSigner = doc && signers.find(s => parseInt(s.user_id) === parseInt(currentUserId));
@@ -45,13 +55,17 @@ const DocumentReviewView = () => {
     // Check if user is a stakeholder (signer) in this document
     const isUserAStakeholder = !!currentUserSigner || isAdmin;
     
+    const isDraftAuthorAction = isLocalDraft && isAuthor && doc?.current_stage_id === 1;
+
     // Determine if user can take action in current stage
-    const canActOnCurrentStage = isSetupMode || 
+    const canActOnCurrentStage = isSetupMode ||
+        isDraftAuthorAction ||
         (doc?.current_stage_id === 2 && (currentUserSignerRole === 'Reviewer' || isAdmin)) ||
         (doc?.current_stage_id === 3 && (currentUserSignerRole === 'Approver' || isAdmin));
     
     // Check if user's role is appropriate for current stage
-    const isRoleAppropriateForStage = (isAuthor && doc?.current_stage_id === 1) ||
+    const isRoleAppropriateForStage = isDraftAuthorAction ||
+        (isAuthor && doc?.current_stage_id === 1) ||
         (currentUserSignerRole === 'Reviewer' && doc?.current_stage_id === 2) ||
         (currentUserSignerRole === 'Approver' && doc?.current_stage_id === 3);
     
@@ -70,13 +84,12 @@ const DocumentReviewView = () => {
     }, [previewUrl]);
 
     const fetchDoc = async () => {
+        setLoading(true);
         try {
             const data = await docService.getDocumentById(id);
             setDoc(data);
             setSigners(data.signers || []);
-            if (data.current_stage_id === 1) {
-                setIsSetupMode(true);
-            }
+            setIsLocalDraft(Boolean(data.is_local_draft));
         } catch (err) {
             console.error("Failed to fetch document:", err);
         } finally {
@@ -87,6 +100,41 @@ const DocumentReviewView = () => {
     useEffect(() => {
         fetchDoc();
     }, [id]);
+
+    // Fetch the original .docx so page 1 can be rendered client-side, exactly like
+    // the placement canvas used during intake. Server preview remains the fallback.
+    useEffect(() => {
+        if (!doc) return undefined;
+
+        const provider = doc.storage_provider;
+        if (!provider || provider === 'NONE') {
+            setSource({ status: 'idle', file: null, error: null });
+            return undefined;
+        }
+
+        let cancelled = false;
+        setSource({ status: 'loading', file: null, error: null });
+
+        docService.getDocumentSource(doc.doc_id)
+            .then((file) => {
+                if (cancelled) return;
+                if (!file) throw new Error('Source file unavailable');
+                // The backend may serve a converted PDF instead of the original
+                // .docx; that cannot be rendered page-by-page client-side.
+                if ((file.type || '').includes('pdf')) {
+                    setSource({ status: 'nonDocx', file: null, error: null });
+                    return;
+                }
+                setSource({ status: 'ready', file, error: null });
+            })
+            .catch((error) => {
+                if (!cancelled) setSource({ status: 'unavailable', file: null, error });
+            });
+
+        return () => {
+            cancelled = true;
+        };
+    }, [doc?.doc_id, doc?.storage_provider]);
 
     useEffect(() => {
         const fetchConfig = async () => {
@@ -103,6 +151,10 @@ const DocumentReviewView = () => {
 
     const handleTransition = async (action) => {
         if (action === 'APPROVE') {
+            if (isAuthor && doc?.current_stage_id === 1 && !currentUserSigner) {
+                confirmTransition(action, false, null);
+                return;
+            }
             setIsSigning(true);
             return;
         }
@@ -129,6 +181,34 @@ const DocumentReviewView = () => {
     };
 
     const confirmTransition = async (action, biometricVerified, sigData) => {
+        if (isLocalDraft && action === 'APPROVE') {
+            setIsPublishing(true);
+            try {
+                const result = await docService.publishLocalDraft(id, signers);
+                navigate(`/documents/${result.doc_id}`, {
+                    state: {
+                        publishSuccess: {
+                            title: doc.title,
+                            signers: signers.map((signer) => ({
+                                name: signer.full_name,
+                                email: signer.email,
+                            })),
+                        },
+                        notificationDemo: {
+                            recorded: result.notificationPayloadRecorded,
+                            error: result.notificationPayloadError,
+                        },
+                    },
+                });
+            } catch (error) {
+                console.error('Failed to publish local draft:', error);
+                alert(`Could not publish the draft: ${error.message}`);
+            } finally {
+                setIsPublishing(false);
+            }
+            return;
+        }
+
         const data = {
             action,
             performer_id: localStorage.getItem('sim_user_id') || (doc.current_stage_id === 1 ? doc.author_id : 1),
@@ -152,34 +232,49 @@ const DocumentReviewView = () => {
 
     const handleSavePositions = async () => {
         try {
-            await fetch(`/api/documents/${id}/signers`, {
-                method: 'PUT',
-                headers: { 
-                    'Content-Type': 'application/json',
-                    'x-user-id': localStorage.getItem('sim_user_id') || '1'
-                },
-                body: JSON.stringify({ signers })
-            });
+            await docService.saveSignerPositions(id, signers);
             alert("Signer positions saved and manifest updated!");
         } catch (err) {
             console.error("Failed to save positions:", err);
+            alert("Could not save signer positions: " + err.message);
         }
     };
+
+    const handleSaveDraft = async () => {
+        setIsSavingDraft(true);
+        try {
+            await docService.saveSignerPositions(id, signers);
+            navigate('/documents');
+        } catch (err) {
+            console.error('Failed to save draft:', err);
+            alert(`Could not save the draft: ${err.message}`);
+        } finally {
+            setIsSavingDraft(false);
+        }
+    };
+
+    const clampPercent = (value) => Math.min(96, Math.max(4, value));
 
     const handleDragStart = (signer) => {
         setActiveSigner(signer);
+        setDragOverPage(null);
     };
 
-    const handleSnapDrop = (e, targetUserId, pageNumber = 2) => {
+    const handleDragEnd = () => {
+        setActiveSigner(null);
+        setDragOverPage(null);
+    };
+
+    const handleDropOnDocument = (e, pageNumber) => {
         e.preventDefault();
         e.stopPropagation();
-        if (!activeSigner || activeSigner.user_id !== targetUserId) {
-            return;
-        }
+        setDragOverPage(null);
+        if (!activeSigner) return;
 
         const rect = e.currentTarget.getBoundingClientRect();
-        const x = ((e.clientX - rect.left) / rect.width) * 100;
-        const y = ((e.clientY - rect.top) / rect.height) * 100;
+        if (!rect.width || !rect.height) return;
+        const x = clampPercent(((e.clientX - rect.left) / rect.width) * 100);
+        const y = clampPercent(((e.clientY - rect.top) / rect.height) * 100);
 
         setSigners(prev => prev.map(s => 
             s.user_id === activeSigner.user_id 
@@ -189,21 +284,22 @@ const DocumentReviewView = () => {
         setActiveSigner(null);
     };
 
-    const handleDropOnDocument = (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        if (!activeSigner) return;
+    const handlePreviewOriginal = async () => {
+        if (showOriginalPreview) {
+            setShowOriginalPreview(false);
+            return;
+        }
 
-        const rect = e.currentTarget.getBoundingClientRect();
-        const x = ((e.clientX - rect.left) / rect.width) * 100;
-        const y = ((e.clientY - rect.top) / rect.height) * 100;
+        setShowOriginalPreview(true);
+        if (previewUrl) return;
 
-        setSigners(prev => prev.map(s => 
-            s.user_id === activeSigner.user_id 
-            ? { ...s, x_pos: x, y_pos: y, page_number: 1 }
-            : s
-        ));
-        setActiveSigner(null);
+        try {
+            const url = await docService.getDocumentPreview(doc.doc_id);
+            setPreviewUrl(url);
+        } catch (err) {
+            setShowOriginalPreview(false);
+            alert('Unable to preview document: ' + err.message);
+        }
     };
 
     if (loading) return (
@@ -216,6 +312,93 @@ const DocumentReviewView = () => {
     );
 
     if (!doc) return <div className="p-8 text-center text-ruby font-bold">Document not found.</div>;
+
+    const isLocalDocument = !!doc.storage_provider && doc.storage_provider !== 'NONE';
+
+    // Signature layers are mounted inside each real page rectangle so saved
+    // x/y percentages correspond to the source document, not the panel.
+    const renderPageOverlay = (pageNumber) => (
+        <div
+            className={cn("absolute inset-0 z-20", (!isSetupMode || !activeSigner) && "pointer-events-none")}
+            onDragOver={(e) => {
+                if (!isSetupMode) return;
+                e.preventDefault();
+                e.stopPropagation();
+                e.dataTransfer.dropEffect = 'move';
+                if (dragOverPage !== pageNumber) setDragOverPage(pageNumber);
+            }}
+            onDragLeave={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget)) {
+                    setDragOverPage((prev) => (prev === pageNumber ? null : prev));
+                }
+            }}
+            onDrop={(e) => handleDropOnDocument(e, pageNumber)}
+        >
+            {isSetupMode && activeSigner && dragOverPage === pageNumber && (
+                <div className="absolute inset-0 flex items-center justify-center bg-primary/5 text-primary text-[10px] uppercase font-bold tracking-widest pointer-events-none">
+                    <span className="rounded-md bg-white/90 px-3 py-1.5 shadow-sm border border-primary/20">
+                        Drop {activeSigner.role_name || activeSigner.role} signature card on Page {pageNumber}
+                    </span>
+                </div>
+            )}
+            {signers.map((s, index) => {
+                if (!(s.x_pos > 0) || Number(s.page_number) !== pageNumber) return null;
+
+                const isMySigner = parseInt(s.user_id) === parseInt(currentUserId);
+                const isMyTurn = canActOnCurrentStage && isRoleAppropriateForStage && isMySigner && !s.signature_data && !currentSignature;
+                const signature = s.signature_data || (isMySigner ? currentSignature : null);
+                const color = SIGNER_COLORS[index % SIGNER_COLORS.length];
+
+                return (
+                    <div
+                        key={`${s.user_id}_page_${pageNumber}`}
+                        style={{
+                            left: `${s.x_pos}%`,
+                            top: `${s.y_pos}%`,
+                            width: 'min(160px, 30%)',
+                            aspectRatio: '8 / 3',
+                            transform: 'translate(-50%, -50%)',
+                            borderColor: color,
+                            backgroundColor: `${color}12`,
+                            boxShadow: isMyTurn ? `0 0 0 3px ${color}24` : undefined
+                        }}
+                        title={`${s.full_name} · ${s.role_name || s.role} · Page ${pageNumber}`}
+                        className={cn(
+                            "absolute flex flex-col items-center justify-center rounded border-2 border-dashed",
+                            isMyTurn
+                                ? "pointer-events-auto shadow-md cursor-pointer animate-pulse hover:scale-105 transition-all"
+                                : "pointer-events-none"
+                        )}
+                        onClick={() => {
+                            if (isMyTurn) {
+                                setActiveSigner(s);
+                                setIsSigning(true);
+                            }
+                        }}
+                    >
+                        <span
+                            className="absolute -top-2 left-1.5 rounded px-1.5 py-[1px] text-[7px] font-black uppercase tracking-widest text-white shadow-sm"
+                            style={{ backgroundColor: color }}
+                        >
+                            {s.role_name || s.role}
+                        </span>
+
+                        {signature ? (
+                            <img
+                                src={signature}
+                                className="max-h-[76%] max-w-[86%] object-contain mix-blend-multiply transition-all duration-500 animate-in zoom-in"
+                                alt={`${s.full_name} Seal`}
+                            />
+                        ) : isMyTurn ? (
+                            <span className="text-[9px] font-black tracking-wider uppercase" style={{ color }}>Click to Sign</span>
+                        ) : (
+                            <span className="max-w-[88%] truncate text-[9px] font-bold tracking-wide" style={{ color }}>{s.full_name}</span>
+                        )}
+                    </div>
+                );
+            })}
+        </div>
+    );
 
     return (
         <div className="flex-1 flex flex-col h-screen overflow-hidden bg-slate-100">
@@ -244,37 +427,28 @@ const DocumentReviewView = () => {
 
                 {/* Header Action Buttons */}
                 <div className="flex items-center gap-2">
-                    <button 
-                        onClick={() => docService.downloadDocument(doc.doc_id)} 
-                        className="px-3 py-2 border border-slate-200 rounded-lg text-xs font-bold text-slate-600 hover:bg-slate-50 transition-colors flex items-center gap-1.5 shadow-sm"
-                        title="Download Source Document"
-                    >
-                        <Download size={14} /> Download Copy
-                    </button>
-                    <button
-                        onClick={async () => {
-                            if (previewUrl) {
-                                setPreviewUrl(null);
-                                setShowOriginalPreview(false);
-                                return;
-                            }
-                            try {
-                                const url = await docService.getDocumentPreview(doc.doc_id);
-                                setPreviewUrl(url);
-                                setShowOriginalPreview(true);
-                            } catch (err) {
-                                alert('Unable to preview document: ' + err.message);
-                            }
-                        }}
-                        className={cn(
-                            "px-3 py-2 border rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 shadow-sm",
-                            showOriginalPreview 
-                                ? "bg-primary/5 border-primary text-primary" 
-                                : "border-slate-200 text-slate-600 hover:bg-slate-50"
-                        )}
-                    >
-                        <Eye size={14} /> {showOriginalPreview ? 'Hide Original' : 'Preview Original'}
-                    </button>
+                    {(!isLocalDraft || doc.file) && (
+                        <button 
+                            onClick={() => docService.downloadDocument(doc.doc_id)} 
+                            className="px-3 py-2 border border-slate-200 rounded-lg text-xs font-bold text-slate-600 hover:bg-slate-50 transition-colors flex items-center gap-1.5 shadow-sm"
+                            title="Download Source Document"
+                        >
+                            <Download size={14} /> Download Copy
+                        </button>
+                    )}
+                    {!isLocalDraft && (
+                        <button
+                            onClick={handlePreviewOriginal}
+                            className={cn(
+                                "px-3 py-2 border rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 shadow-sm",
+                                showOriginalPreview 
+                                    ? "bg-primary/5 border-primary text-primary" 
+                                    : "border-slate-200 text-slate-600 hover:bg-slate-50"
+                            )}
+                        >
+                            <Eye size={14} /> {showOriginalPreview ? 'Hide Original' : 'Preview Original'}
+                        </button>
+                    )}
                     <button 
                         onClick={() => setShowTrail(!showTrail)}
                         className={cn(
@@ -288,6 +462,46 @@ const DocumentReviewView = () => {
                     </button>
                 </div>
             </header>
+
+            {publishSuccess && (
+                <section
+                    role="status"
+                    className="mx-6 mt-4 rounded-xl border border-emerald-200 bg-emerald-50 px-5 py-4 text-emerald-950"
+                >
+                    <div className="flex items-start gap-3">
+                        <div className="mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-emerald-100 text-emerald">
+                            <CheckCircle2 size={22} />
+                        </div>
+                        <div className="min-w-0">
+                            <h2 className="text-base font-bold">Success! Your document has been submitted</h2>
+                            <p className="mt-1 text-sm font-semibold">{publishSuccess.title}</p>
+                            {publishSuccess.signers.length > 0 && (
+                                <p className="mt-2 text-xs text-emerald-900">
+                                    Workflow participants: {publishSuccess.signers
+                                        .map((signer) => signer.name || signer.email)
+                                        .filter(Boolean)
+                                        .join(', ')}
+                                </p>
+                            )}
+                        </div>
+                    </div>
+                </section>
+            )}
+
+            {notificationDemo && (
+                <div className={cn(
+                    "px-6 py-2 text-xs font-medium border-b",
+                    notificationDemo.error
+                        ? "bg-amber-50 border-amber-200 text-amber-800"
+                        : "bg-blue-50 border-blue-100 text-blue-800"
+                )}>
+                    {notificationDemo.error
+                        ? `Workflow published, but the demo notification payload could not be saved: ${notificationDemo.error}`
+                        : notificationDemo.recorded
+                            ? 'Demo notification payload prepared for reviewers and approvers. No email was sent.'
+                            : 'Workflow published. No notification recipients were configured.'}
+                </div>
+            )}
 
             <div className="flex-1 flex overflow-hidden relative">
                 
@@ -315,6 +529,7 @@ const DocumentReviewView = () => {
                                             key={s.user_id}
                                             draggable
                                             onDragStart={() => handleDragStart(s)}
+                                            onDragEnd={handleDragEnd}
                                             className={cn(
                                                 "p-3 rounded-lg border flex items-center gap-3 cursor-grab active:cursor-grabbing select-none transition-all group hover:border-primary hover:shadow-md",
                                                 s.x_pos > 0 ? "bg-emerald/5 border-emerald/20 text-emerald" : "bg-white border-slate-100"
@@ -352,6 +567,7 @@ const DocumentReviewView = () => {
                                         key={s.user_id}
                                         draggable
                                         onDragStart={() => handleDragStart(s)}
+                                        onDragEnd={handleDragEnd}
                                         className={cn(
                                             "w-7 h-7 rounded-full flex items-center justify-center text-[10px] font-bold border transition-all cursor-grab active:cursor-grabbing shadow-sm",
                                             s.x_pos > 0 ? "bg-emerald text-white border-emerald" : "bg-slate-50 border-slate-200 text-slate-600"
@@ -379,119 +595,67 @@ const DocumentReviewView = () => {
                         </div>
                     )}
 
-                    {/* Page 1: Main Document */}
-                    <div className="bg-white shadow-xl min-h-[960px] w-full max-w-4xl border border-slate-200/60 relative p-16 md:p-20 shrink-0 flex flex-col select-none rounded-lg">
-                        <div className="absolute -left-12 top-0 text-[9px] font-black text-slate-400 bg-white border border-slate-100 px-2 py-1 rounded shadow-sm">PAGE 1</div>
-                        
-                        {/* Interactive Watermark */}
-                        {doc.current_stage_id < 4 && (
-                            <div className="absolute inset-0 flex items-center justify-center opacity-[0.015] pointer-events-none select-none overflow-hidden">
-                                <span className="text-7xl font-black rotate-45 uppercase tracking-[0.2em]">CONFIDENTIAL DRAFT</span>
-                            </div>
-                        )}
+                    {/* Source document pages */}
+                    {isLocalDocument ? (
+                        <ReviewDocumentPage
+                            file={source.file}
+                            sourceStatus={source.status}
+                            previewSrc={previewUrl || `/api/documents/${doc.doc_id}/preview?userId=${currentUserId}`}
+                            renderOverlay={renderPageOverlay}
+                            documentTitle={doc.title}
+                            transactionReference={`#DS-${doc.doc_id}-${new Date(doc.created_at).getFullYear()}`}
+                        />
+                    ) : (
+                        <div className="bg-white shadow-xl min-h-[960px] w-full max-w-4xl border border-slate-200/60 relative p-16 md:p-20 shrink-0 flex flex-col select-none rounded-lg">
+                            <div className="absolute -left-12 top-0 text-[9px] font-black text-slate-400 bg-white border border-slate-100 px-2 py-1 rounded shadow-sm">PAGE 1</div>
 
-                        <div className="flex-1 flex flex-col font-serif">
-                            {/* Document header markup */}
-                            <div className="flex justify-between items-start mb-8 border-b-4 border-slate-800 pb-5">
-                                <div className="text-2xl font-black tracking-tight text-slate-800">DOC<span className="text-primary">SIGNER</span> LOGISTICS</div>
-                                <div className="text-right">
-                                    <div className="text-[9px] font-bold text-slate-400 uppercase tracking-widest">TRANSACTION REFERENCE</div>
-                                    <div className="text-xs font-mono font-bold text-primary">#DS-{doc.doc_id}-{new Date(doc.created_at).getFullYear()}</div>
-                                </div>
-                            </div>
-
-                            <h2 className="text-xl font-extrabold text-slate-800 border-b border-slate-200 pb-2 mb-6 uppercase tracking-tight">{doc.title}</h2>
-
-                            {/* Main Document Frame */}
-                            {doc.storage_provider && doc.storage_provider !== 'NONE' ? (
-                                <div className="w-full flex-1 rounded-lg overflow-hidden border border-slate-200 shadow-inner bg-slate-50 flex flex-col min-h-[600px] relative">
-                                    <iframe
-                                        src={previewUrl || `/api/documents/${doc.doc_id}/preview?userId=${currentUserId}`}
-                                        className="w-full flex-1 border-0"
-                                        title="Compliance Document Frame"
-                                    />
-                                    {/* Glass Placement Layer */}
-                                    <div
-                                        className={cn("absolute inset-0 z-20", (!isSetupMode || !activeSigner) && "pointer-events-none")}
-                                        onDragOver={(e) => {
-                                            if (isSetupMode) {
-                                                e.preventDefault();
-                                                e.dataTransfer.dropEffect = 'move';
-                                            }
-                                        }}
-                                        onDrop={handleDropOnDocument}
-                                    >
-                                        {isSetupMode && activeSigner && (
-                                            <div className="absolute inset-0 flex items-center justify-center bg-primary/5 text-primary text-[10px] uppercase font-bold tracking-widest pointer-events-none">
-                                                Drop reviewer signature card on Page 1
-                                            </div>
-                                        )}
-                                        {signers.map(s => s.x_pos > 0 && s.page_number === 1 && (
-                                            <div 
-                                                key={s.user_id + '_preview_sig'}
-                                                style={{ 
-                                                    left: `${s.x_pos}%`, 
-                                                    top: `${s.y_pos}%`, 
-                                                    width: '160px', 
-                                                    height: '60px',
-                                                    transform: 'translate(-50%, -50%)'
-                                                }}
-                                                className={cn(
-                                                    "absolute flex flex-col items-center justify-center border border-dashed rounded",
-                                                    (canActOnCurrentStage && isRoleAppropriateForStage && parseInt(s.user_id) === parseInt(currentUserId) && !s.signature_data && !currentSignature) 
-                                                        ? "pointer-events-auto border-primary bg-primary/10 shadow-md cursor-pointer animate-pulse hover:bg-primary/20 hover:scale-105 transition-all" 
-                                                        : "pointer-events-none border-slate-300 bg-slate-50/50"
-                                                )}
-                                                onClick={() => {
-                                                    if (canActOnCurrentStage && isRoleAppropriateForStage && parseInt(s.user_id) === parseInt(currentUserId) && !s.signature_data && !currentSignature) {
-                                                        setActiveSigner(s);
-                                                        setIsSigning(true);
-                                                    }
-                                                }}
-                                            >
-                                                {(s.signature_data || (s.user_id === parseInt(currentUserId) && currentSignature)) ? (
-                                                    <img 
-                                                        src={s.signature_data || currentSignature} 
-                                                        className="h-12 mix-blend-multiply transition-all duration-500 animate-in zoom-in" 
-                                                        alt={`${s.full_name} Seal`} 
-                                                    />
-                                                ) : (
-                                                    (canActOnCurrentStage && isRoleAppropriateForStage && parseInt(s.user_id) === parseInt(currentUserId)) ? (
-                                                        <span className="text-[9px] font-black text-primary tracking-wider uppercase">Click to Sign</span>
-                                                    ) : (
-                                                        <span className="text-[9px] font-bold text-slate-400 tracking-wider">[{s.full_name}]</span>
-                                                    )
-                                                )}
-                                            </div>
-                                        ))}
-                                    </div>
-                                </div>
-                            ) : doc.google_doc_url ? (
-                                <div className="w-full flex-1 rounded-lg overflow-hidden border border-slate-200 shadow-inner flex flex-col min-h-[600px]">
-                                    <iframe
-                                        src={doc.google_doc_url.replace('/edit','/preview')}
-                                        className="w-full flex-1 border-0"
-                                        title="Google Workspace Document Preview"
-                                        allow="autoplay"
-                                    />
-                                </div>
-                            ) : (
-                                <div className="space-y-6 text-sm text-slate-700 leading-relaxed text-justify pr-2 flex-1">
-                                    <p><strong>1. PROVISIONS OF INTENT:</strong> This transactional record represents the compliance ledger initialized and authorized by the initiating creator <span className="text-primary font-bold">{doc.author_name}</span>. This contract dictates subsequent signers must perform execution within SOC 2 SLA limits.</p>
-                                    <p><strong>2. CRYPTOGRAPHIC SAFEGUARDS:</strong> The final record generated on completion of the state workflow will be watermarked and hashed using SHA-512 cryptographic checks, locking version changes.</p>
-                                    <p><strong>3. CONSENT OF CONTRACT:</strong> By continuing through the sign-off manifest gates, all stakeholders acknowledge legal consent under ESIGN frameworks.</p>
+                            {/* Interactive Watermark */}
+                            {doc.current_stage_id < 4 && (
+                                <div className="absolute inset-0 flex items-center justify-center opacity-[0.015] pointer-events-none select-none overflow-hidden">
+                                    <span className="text-7xl font-black rotate-45 uppercase tracking-[0.2em]">CONFIDENTIAL DRAFT</span>
                                 </div>
                             )}
-                        </div>
-                    </div>
 
-                    {/* Page 2: Signature Workflow Manifest */}
+                            {renderPageOverlay(1)}
+
+                            <div className="flex-1 flex flex-col font-serif">
+                                {/* Document header markup */}
+                                <div className="flex justify-between items-start mb-8 border-b-4 border-slate-800 pb-5">
+                                    <div className="text-2xl font-black tracking-tight text-slate-800">DOC<span className="text-primary">SIGNER</span> LOGISTICS</div>
+                                    <div className="text-right">
+                                        <div className="text-[9px] font-bold text-slate-400 uppercase tracking-widest">TRANSACTION REFERENCE</div>
+                                        <div className="text-xs font-mono font-bold text-primary">#DS-{doc.doc_id}-{new Date(doc.created_at).getFullYear()}</div>
+                                    </div>
+                                </div>
+
+                                <h2 className="text-xl font-extrabold text-slate-800 border-b border-slate-200 pb-2 mb-6 uppercase tracking-tight">{doc.title}</h2>
+
+                                {doc.google_doc_url ? (
+                                    <div className="w-full flex-1 rounded-lg overflow-hidden border border-slate-200 shadow-inner flex flex-col min-h-[600px]">
+                                        <iframe
+                                            src={doc.google_doc_url.replace('/edit','/preview')}
+                                            className="w-full flex-1 border-0"
+                                            title="Google Workspace Document Preview"
+                                            allow="autoplay"
+                                        />
+                                    </div>
+                                ) : (
+                                    <div className="space-y-6 text-sm text-slate-700 leading-relaxed text-justify pr-2 flex-1">
+                                        <p><strong>1. PROVISIONS OF INTENT:</strong> This transactional record represents the compliance ledger initialized and authorized by the initiating creator <span className="text-primary font-bold">{doc.author_name}</span>. This contract dictates subsequent signers must perform execution within SOC 2 SLA limits.</p>
+                                        <p><strong>2. CRYPTOGRAPHIC SAFEGUARDS:</strong> The final record generated on completion of the state workflow will be watermarked and hashed using SHA-512 cryptographic checks, locking version changes.</p>
+                                        <p><strong>3. CONSENT OF CONTRACT:</strong> By continuing through the sign-off manifest gates, all stakeholders acknowledge legal consent under ESIGN frameworks.</p>
+                                    </div>
+                                )}
+                            </div>
+                        </div>
+                    )}
+
+                    {/* Workflow signature manifest — a ledger, not a source page */}
                     {showSignatureManifest && (
                         <div className="bg-white shadow-xl min-h-[960px] w-full max-w-4xl border border-slate-200/60 relative p-16 md:p-20 shrink-0 flex flex-col select-none rounded-lg">
-                            <div className="absolute -left-12 top-0 text-[9px] font-black text-slate-400 bg-white border border-slate-100 px-2 py-1 rounded shadow-sm">PAGE 2</div>
-                            
                             <div className="flex-1 flex flex-col font-serif">
                                 <div className="border-b border-slate-800 pb-4 mb-8">
+                                    <p className="text-[8px] font-black text-primary tracking-[0.18em] uppercase mb-1">Workflow ledger · not a source page</p>
                                     <h2 className="text-xl font-extrabold text-slate-800 uppercase tracking-tight">Compliance Signature Manifest</h2>
                                     <p className="text-[9px] text-slate-400 font-bold mt-1 tracking-wider uppercase">LEDGER IDENTIFIER: {doc.doc_id}-{doc.version}</p>
                                 </div>
@@ -520,6 +684,7 @@ const DocumentReviewView = () => {
                                                                 <div
                                                                     draggable
                                                                     onDragStart={() => handleDragStart(s)}
+                                                                    onDragEnd={handleDragEnd}
                                                                     className={cn(
                                                                         "inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg border cursor-grab active:cursor-grabbing select-none transition-all text-xs",
                                                                         s.x_pos > 0
@@ -546,26 +711,25 @@ const DocumentReviewView = () => {
                                                                 {s.status}
                                                             </span>
                                                         </td>
-                                                        {/* Interactive Placement Zone / Click box */}
-                                                        <td
-                                                            className={cn(
-                                                                "p-3 text-center border-l border-slate-50",
-                                                                isSetupMode && s.x_pos === 0 ? "bg-primary/5 animate-pulse" : ""
-                                                            )}
-                                                            onDragOver={(e) => { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; }}
-                                                            onDrop={(e) => handleSnapDrop(e, s.user_id, 2)}
-                                                        >
+                                                        {/* Placement status / signature gate */}
+                                                        <td className="p-3 text-center border-l border-slate-50">
                                                             {isSetupMode ? (
                                                                 <div className={cn(
                                                                     "w-44 h-12 rounded-lg flex flex-col items-center justify-center gap-1 transition-all mx-auto border-2 text-xs",
                                                                     s.x_pos > 0
                                                                         ? "bg-emerald/5 border-emerald-300 text-emerald"
-                                                                        : "bg-white border-dashed border-slate-300 text-slate-400 hover:border-primary hover:text-primary cursor-pointer"
+                                                                        : "bg-white border-dashed border-slate-300 text-slate-400"
                                                                 )}>
                                                                     {s.x_pos > 0 ? (
-                                                                        <div className="flex items-center gap-1"><CheckCircle2 size={14} /><span className="text-[9px] font-bold uppercase">Zone Defined</span></div>
+                                                                        <div className="flex items-center gap-1">
+                                                                            <CheckCircle2 size={14} />
+                                                                            <span className="text-[9px] font-bold uppercase">Placed on page {s.page_number || 1}</span>
+                                                                        </div>
                                                                     ) : (
-                                                                        <div className="flex flex-col items-center"><MousePointer2 size={12} /><span className="text-[8px] font-bold uppercase mt-0.5">Drop Name Placement</span></div>
+                                                                        <div className="flex flex-col items-center">
+                                                                            <MousePointer2 size={12} />
+                                                                            <span className="text-[8px] font-bold uppercase mt-0.5">Place on a document page</span>
+                                                                        </div>
                                                                     )}
                                                                 </div>
                                                             ) : (
@@ -603,35 +767,8 @@ const DocumentReviewView = () => {
                                 </div>
 
                                 <p className="text-[10px] text-slate-500 italic mb-10 leading-relaxed border-l-2 border-primary/20 pl-3 py-1 bg-slate-50 rounded-r">
-                                    Manifest Seal: This workflow transitions and signature seals comply with ESIGN standards. Sealing represents irrevocable consent of Page 1 compliance requirements.
+                                    Manifest Seal: This workflow transitions and signature seals comply with ESIGN standards. Sealing represents irrevocable consent of the source document.
                                 </p>
-
-                                {/* Signature overlays on Page 2 */}
-                                <div className="absolute inset-0 pointer-events-none">
-                                    {signers.map(s => s.x_pos > 0 && s.page_number === 2 && (
-                                        <div 
-                                            key={s.user_id + '_real_sig'}
-                                            style={{ 
-                                                left: `${s.x_pos}%`, 
-                                                top: `${s.y_pos}%`, 
-                                                width: '160px', 
-                                                height: '60px',
-                                                transform: 'translate(-50%, -50%)'
-                                            }}
-                                            className="absolute flex flex-col items-center justify-center pt-2 border border-dashed border-emerald/20 bg-emerald/5 rounded"
-                                        >
-                                            {(s.signature_data || (s.user_id === parseInt(currentUserId) && currentSignature)) ? (
-                                                <img 
-                                                    src={s.signature_data || currentSignature} 
-                                                    className="h-12 mix-blend-multiply transition-all duration-500 animate-in zoom-in" 
-                                                    alt={`${s.full_name} Seal`} 
-                                                />
-                                            ) : (
-                                                <span className="text-[9px] font-bold text-slate-350">[{s.full_name}]</span>
-                                            )}
-                                        </div>
-                                    ))}
-                                </div>
                             </div>
                         </div>
                     )}
@@ -653,6 +790,11 @@ const DocumentReviewView = () => {
 
                     {!rightPanelCollapsed ? (
                         <div className="flex-1 flex flex-col h-full animate-in fade-in duration-300">
+                            {isLocalDraft && (
+                                <div className="mb-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-[10px] font-medium leading-relaxed text-amber-800">
+                                    Browser-only draft: saved on this device. Reviewers cannot see it until you publish.
+                                </div>
+                            )}
                             
                             {/* If Show Audit Trail is active, render Audit logs timeline */}
                             {showTrail ? (
@@ -711,6 +853,11 @@ const DocumentReviewView = () => {
                                     {canReviewOrSign ? (
                                         showActionPanel ? (
                                             <div className="flex-1 flex flex-col justify-between h-full">
+                                                {isLocalDraft && (
+                                                    <div className="mb-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[10px] font-semibold text-amber-800">
+                                                        Draft is ready to publish to reviewers. Publish will create the workflow and notify assigned reviewers and approvers.
+                                                    </div>
+                                                )}
                                                 <div className="space-y-5">
                                                     <div>
                                                         <label className="text-[9px] font-black text-slate-400 uppercase tracking-widest block mb-1.5">
@@ -744,7 +891,7 @@ const DocumentReviewView = () => {
 
                                                 {/* Action buttons footer */}
                                                 <div className="border-t border-slate-100 pt-4 mt-auto space-y-3">
-                                                    {doc.current_stage_id === 1 && (
+                                                    {doc.current_stage_id === 1 && !isLocalDraft && (
                                                         <button
                                                             onClick={handleSavePositions}
                                                             className="w-full h-11 bg-white border border-slate-200 text-slate-700 text-[10px] font-black uppercase tracking-widest rounded-lg hover:border-primary hover:text-primary transition-all flex items-center justify-center gap-1.5 shadow-sm"
@@ -753,7 +900,36 @@ const DocumentReviewView = () => {
                                                         </button>
                                                     )}
 
-                                                    {hasCurrentUserSigned ? (
+                                                    {isLocalDraft ? (
+                                                        <div className="flex gap-2">
+                                                            <button
+                                                                onClick={handleSaveDraft}
+                                                                disabled={isSavingDraft || isPublishing}
+                                                                className="flex-1 h-12 bg-white border border-slate-200 text-slate-700 text-[10px] font-black uppercase tracking-widest rounded-lg hover:border-primary hover:text-primary transition-all flex items-center justify-center gap-1.5 shadow-sm disabled:opacity-50"
+                                                            >
+                                                                {isSavingDraft ? (
+                                                                    <><Hash className="animate-spin" size={13} /> Saving...</>
+                                                                ) : (
+                                                                    <><FileText size={13} /> Save Draft</>
+                                                                )}
+                                                            </button>
+                                                            <button
+                                                                onClick={() => handleTransition('APPROVE')}
+                                                                disabled={isVerifying || isSigning || isPublishing || isSavingDraft || (doc.current_stage_id === 1 && signers.some(s => s.x_pos === 0))}
+                                                                className={cn(
+                                                                    "flex-[1.4] h-12 text-white font-bold flex items-center justify-center gap-2 text-xs rounded-lg transition-all shadow-md active:scale-95",
+                                                                    isVerifying ? "bg-emerald animate-pulse" : "bg-primary hover:bg-primary/95",
+                                                                    (doc.current_stage_id === 1 && signers.some(s => s.x_pos === 0)) && "bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed shadow-none"
+                                                                )}
+                                                            >
+                                                                {isPublishing ? (
+                                                                    <><Hash className="animate-spin" size={14} /> Publishing...</>
+                                                                ) : (
+                                                                    <><CheckCircle2 size={16} /> Publish to Reviewers</>
+                                                                )}
+                                                            </button>
+                                                        </div>
+                                                    ) : !isLocalDraft && hasCurrentUserSigned ? (
                                                         <button
                                                             onClick={() => handleTransition('UNAPPROVE')}
                                                             className="w-full h-11 bg-slate-100 border border-slate-200 hover:bg-slate-200 text-slate-700 text-[10px] font-black uppercase tracking-widest rounded-lg transition-all flex items-center justify-center gap-1.5 active:scale-95"
@@ -763,14 +939,16 @@ const DocumentReviewView = () => {
                                                     ) : (
                                                         <button
                                                             onClick={() => handleTransition('APPROVE')}
-                                                            disabled={isVerifying || isSigning || (doc.current_stage_id === 1 && signers.some(s => s.x_pos === 0))}
+                                                            disabled={isVerifying || isSigning || isPublishing || (doc.current_stage_id === 1 && signers.some(s => s.x_pos === 0))}
                                                             className={cn(
                                                                 "w-full h-12 text-white font-bold flex items-center justify-center gap-2 text-xs rounded-lg transition-all shadow-md active:scale-95",
                                                                 isVerifying ? "bg-emerald animate-pulse" : "bg-primary hover:bg-primary/95",
                                                                 (doc.current_stage_id === 1 && signers.some(s => s.x_pos === 0)) && "bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed shadow-none"
                                                             )}
                                                         >
-                                                            {isVerifying ? (
+                                                            {isPublishing ? (
+                                                                <><Hash className="animate-spin" size={14} /> Publishing...</>
+                                                            ) : isVerifying ? (
                                                                 <><Hash className="animate-spin" size={14} /> Sealing Document...</>
                                                             ) : (
                                                                 <>
@@ -799,12 +977,15 @@ const DocumentReviewView = () => {
                                                     <FileText size={20} />
                                                 </div>
                                                 <h3 className="font-bold text-slate-800 text-sm mb-1">
-                                                    {currentUserSignerRole === 'Reviewer' && doc?.current_stage_id > 2 ? 'Review Complete' : 
+                                                    {doc?.current_stage_id === 1 && currentUserSignerRole === 'Reviewer' ? 'Review Not Started' :
+                                                     currentUserSignerRole === 'Reviewer' && doc?.current_stage_id > 2 ? 'Review Complete' :
                                                      currentUserSignerRole === 'Approver' && doc?.current_stage_id < 3 ? 'Awaiting Approval Stage' :
                                                      'Compliance Workflow Active'}
                                                 </h3>
                                                 <p className="text-[10px] text-slate-500 leading-relaxed px-4">
-                                                    {currentUserSignerRole === 'Reviewer' && doc?.current_stage_id === 2 ? 
+                                                    {doc?.current_stage_id === 1 && currentUserSignerRole === 'Reviewer' ?
+                                                        `This document is still in Draft. The author must publish it before review actions are available.${doc.status === 'PENDING_REVIEW' ? ' Its status says Pending Review, but the workflow stage is still Draft.' : ''}` :
+                                                    currentUserSignerRole === 'Reviewer' && doc?.current_stage_id === 2 ?
                                                         "Review phase is active. Provide your feedback above." :
                                                     currentUserSignerRole === 'Reviewer' && doc?.current_stage_id > 2 ? 
                                                         "Your review is complete. Document is now awaiting approval." :
@@ -827,7 +1008,7 @@ const DocumentReviewView = () => {
                                             </div>
                                         )
                                     ) : (
-                                        <div className="flex-1 flex flex-col justify-center text-center py-10 animate-in fade-in duration-300">
+                                        <div className="flex-1 flex flex-col justify-start text-center py-10 animate-in fade-in duration-300">
                                             <div className="w-12 h-12 rounded-full bg-emerald/10 text-emerald flex items-center justify-center mx-auto mb-3 shadow-inner">
                                                 <CheckCircle2 size={20} />
                                             </div>
@@ -860,6 +1041,52 @@ const DocumentReviewView = () => {
                     )}
                 </div>
             </div>
+
+            {/* Original source preview */}
+            {showOriginalPreview && (
+                <div
+                    className="fixed inset-0 z-[90] bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4"
+                    onClick={() => setShowOriginalPreview(false)}
+                >
+                    <div
+                        className="w-[min(1100px,94vw)] h-[92vh] bg-white rounded-xl border border-slate-200 shadow-2xl flex flex-col overflow-hidden animate-in zoom-in-95 duration-200"
+                        onClick={(e) => e.stopPropagation()}
+                    >
+                        <div className="h-14 px-5 flex items-center justify-between border-b border-slate-100 shrink-0">
+                            <div className="flex items-center gap-2 min-w-0">
+                                <div className="w-7 h-7 rounded-lg bg-primary/10 text-primary flex items-center justify-center shrink-0">
+                                    <Eye size={14} />
+                                </div>
+                                <div className="min-w-0">
+                                    <p className="text-xs font-bold text-slate-800 leading-none">Original Source Preview</p>
+                                    <p className="text-[9px] text-slate-400 font-medium truncate mt-1">{doc.title}</p>
+                                </div>
+                            </div>
+                            <button
+                                onClick={() => setShowOriginalPreview(false)}
+                                className="p-2 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors"
+                                aria-label="Close original preview"
+                            >
+                                <X size={16} />
+                            </button>
+                        </div>
+                        <div className="flex-1 relative bg-slate-100">
+                            {previewUrl ? (
+                                <iframe
+                                    src={previewUrl}
+                                    className="absolute inset-0 w-full h-full border-0 bg-white"
+                                    title="Original source document preview"
+                                />
+                            ) : (
+                                <div className="absolute inset-0 flex flex-col items-center justify-center gap-3">
+                                    <div className="animate-spin rounded-full h-9 w-9 border-4 border-slate-200 border-t-primary" />
+                                    <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Loading source preview...</span>
+                                </div>
+                            )}
+                        </div>
+                    </div>
+                </div>
+            )}
 
             {/* Electronic signature Biometric sealing container */}
             {isSigning && (

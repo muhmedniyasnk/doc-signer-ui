@@ -5,10 +5,12 @@ import { StatusBadge } from '../components/CommonUI';
 import { docService } from '../services/docService';
 import { useNavigate } from 'react-router-dom';
 import UploadModal from '../components/UploadModal';
+import { hasRole } from '../utils/userRoles';
 
 const DocumentsListView = ({ currentUser }) => {
-    const canCreate = ['Author', 'Admin'].includes(currentUser?.role);
-    const isAuthor = currentUser?.role === 'Author';
+    const canCreate = hasRole(currentUser, 'Author') || hasRole(currentUser, 'Admin');
+    const isAuthor = hasRole(currentUser, 'Author');
+    const isAdmin = hasRole(currentUser, 'Admin');
     const [documents, setDocuments] = useState([]);
     const [filteredDocs, setFilteredDocs] = useState([]);
     const [loading, setLoading] = useState(true);
@@ -96,7 +98,7 @@ const DocumentsListView = ({ currentUser }) => {
     }, [openMenuDocId, actionMenuAnchor, documents]);
 
     const canManageDraft = (doc) =>
-        isAuthor &&
+        canCreate &&
         doc.status === 'DRAFT' &&
         String(doc.author_id) === String(currentUser.user_id);
 
@@ -105,7 +107,7 @@ const DocumentsListView = ({ currentUser }) => {
     const downloadDocument = async (doc) => {
         closeActionMenu();
         try {
-            await docService.downloadDocument(doc.doc_id);
+            await docService.downloadDocument(doc.doc_id, doc);
         } catch (err) {
             console.error('Failed to download document', err);
             window.alert(`Could not download "${doc.title}". ${err.message}`);
@@ -210,13 +212,36 @@ const DocumentsListView = ({ currentUser }) => {
         if (activeTab === 'pending') {
             // Pending means submitted and waiting at a signer stage, not a saved draft.
             docs = docs.filter(d => {
-                if (currentUser.role === 'Author') {
-                    return (d.current_stage_id === 2 || d.current_stage_id === 3) &&
-                        String(d.author_id) === String(currentUser.user_id);
-                }
-                if (currentUser.role === 'Reviewer') return d.current_stage_id === 2;
-                if (currentUser.role === 'Approver') return d.current_stage_id === 3;
-                return d.current_stage_id === 2 || d.current_stage_id === 3;
+                const signers = Array.isArray(d.signers) ? d.signers : [];
+                const assignedSigner = signers.find((signer) =>
+                    String(signer.user_id) === String(currentUser.user_id)
+                );
+                const signerStatus = String(assignedSigner?.status || '').toUpperCase();
+                const signerRole = String(
+                    assignedSigner?.role_name || assignedSigner?.role || ''
+                ).toLowerCase();
+                const isSigned = ['SIGNED', 'APPROVED', 'COMPLETED', 'DONE'].includes(signerStatus);
+                const fallbackAssignedUser = Number(d.current_stage_id) === 2
+                    ? d.assigned_reviewer_id ?? d.reviewer_user_id
+                    : d.assigned_approver_id ?? d.approver_user_id;
+                const isFallbackAssigned = fallbackAssignedUser != null &&
+                    String(fallbackAssignedUser) === String(currentUser.user_id);
+                const isReviewerPending = hasRole(currentUser, 'Reviewer') &&
+                    Number(d.current_stage_id) === 2 &&
+                    (assignedSigner ? signerRole.includes('review') : isFallbackAssigned) &&
+                    !isSigned;
+                const isApproverPending = hasRole(currentUser, 'Approver') &&
+                    Number(d.current_stage_id) === 3 &&
+                    (assignedSigner ? signerRole.includes('approv') : isFallbackAssigned) &&
+                    !isSigned;
+                const isAuthorsPending = isAuthor &&
+                    String(d.author_id) === String(currentUser.user_id) &&
+                    [2, 3].includes(Number(d.current_stage_id)) &&
+                    d.status !== 'CLOSED';
+                return isAdmin
+                    ? [2, 3].includes(Number(d.current_stage_id)) &&
+                        d.status !== 'DRAFT' && d.status !== 'CLOSED'
+                    : isReviewerPending || isApproverPending || isAuthorsPending;
             });
         } else if (activeTab === 'drafts') {
             docs = docs.filter(d =>
@@ -285,7 +310,7 @@ const DocumentsListView = ({ currentUser }) => {
                     <div className="flex border-b border-slate-100 gap-6 overflow-x-auto whitespace-nowrap scrollbar-none">
                         {[
                             { id: 'all', label: 'All Documents' },
-                            ...(isAuthor ? [{ id: 'drafts', label: 'Drafts' }] : []),
+                            ...(canCreate ? [{ id: 'drafts', label: 'Drafts' }] : []),
                             { id: 'pending', label: 'Pending Action' },
                             { id: 'completed', label: 'Completed' },
                             { id: 'archived', label: 'Archived' }

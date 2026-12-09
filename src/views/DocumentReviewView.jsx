@@ -5,13 +5,21 @@ import { StageProgressBar, StatusBadge, cn } from '../components/CommonUI';
 import { docService } from '../services/docService';
 import SignaturePad from '../components/SignaturePad';
 import ReviewDocumentPage from '../components/ReviewDocumentPage';
-import { SIGNER_COLORS } from '../utils/signerColors';
+import {
+    SIGNER_COLORS,
+    SIGNATURE_BOX_WIDTH_PX,
+    SIGNATURE_BOX_HEIGHT_PX,
+} from '../utils/signerColors';
+import { hasRole } from '../utils/userRoles';
+import { getGoogleDocsPreviewUrl } from '../utils/googleDocs';
+import ThemeToggle from '../components/ThemeToggle';
 
-const DocumentReviewView = () => {
+const DocumentReviewView = ({ currentUser, theme, onToggleTheme }) => {
     const { id } = useParams();
     const navigate = useNavigate();
     const location = useLocation();
     const [doc, setDoc] = useState(null);
+    const googleDocUrl = doc?.google_doc_url || doc?.createPayload?.google_doc_url || '';
     const [loading, setLoading] = useState(true);
     const [comments, setComments] = useState('');
     const [returnReason, setReturnReason] = useState('');
@@ -31,18 +39,23 @@ const DocumentReviewView = () => {
     const [isLocalDraft, setIsLocalDraft] = useState(false);
     const [isPublishing, setIsPublishing] = useState(false);
     const [isSavingDraft, setIsSavingDraft] = useState(false);
-    const notificationDemo = location.state?.notificationDemo;
+    const notificationRequested = location.state?.notificationRequested;
     const publishSuccess = location.state?.publishSuccess;
 
     const currentUserId = localStorage.getItem('sim_user_id');
-    const currentUserRole = localStorage.getItem('sim_user_role');
-    const isAuthor = doc && String(currentUserId) === String(doc.author_id);
-    const isAdmin = currentUserRole === 'Admin';
+    const isAdmin = hasRole(currentUser, 'Admin');
+    const isAuthor = doc &&
+        String(currentUserId) === String(doc.author_id) &&
+        (hasRole(currentUser, 'Author') || isAdmin);
     const isSetupMode = doc?.current_stage_id === 1 && isAuthor;
     
     // Determine current user's role in this document (if any)
     const currentUserSigner = doc && signers.find(s => parseInt(s.user_id) === parseInt(currentUserId));
     const currentUserSignerRole = currentUserSigner?.role_name || currentUserSigner?.role;
+    const isCurrentUserReviewer = hasRole(currentUser, 'Reviewer') &&
+        hasRole({ role: currentUserSignerRole }, 'Reviewer');
+    const isCurrentUserApprover = hasRole(currentUser, 'Approver') &&
+        hasRole({ role: currentUserSignerRole }, 'Approver');
     
     // Check if current user has already signed at this stage
     const hasCurrentUserSigned = currentUserSigner?.status === 'SIGNED';
@@ -53,21 +66,22 @@ const DocumentReviewView = () => {
     const allApproversHaveSigned = signedApproversCount === approversAtCurrentStage.length;
     
     // Check if user is a stakeholder (signer) in this document
-    const isUserAStakeholder = !!currentUserSigner || isAdmin;
+    const isUserAStakeholder = (!!currentUserSigner &&
+        (isCurrentUserReviewer || isCurrentUserApprover)) || isAdmin;
     
     const isDraftAuthorAction = isLocalDraft && isAuthor && doc?.current_stage_id === 1;
 
     // Determine if user can take action in current stage
     const canActOnCurrentStage = isSetupMode ||
         isDraftAuthorAction ||
-        (doc?.current_stage_id === 2 && (currentUserSignerRole === 'Reviewer' || isAdmin)) ||
-        (doc?.current_stage_id === 3 && (currentUserSignerRole === 'Approver' || isAdmin));
+        (doc?.current_stage_id === 2 && (isCurrentUserReviewer || isAdmin)) ||
+        (doc?.current_stage_id === 3 && (isCurrentUserApprover || isAdmin));
     
     // Check if user's role is appropriate for current stage
     const isRoleAppropriateForStage = isDraftAuthorAction ||
         (isAuthor && doc?.current_stage_id === 1) ||
-        (currentUserSignerRole === 'Reviewer' && doc?.current_stage_id === 2) ||
-        (currentUserSignerRole === 'Approver' && doc?.current_stage_id === 3);
+        (isCurrentUserReviewer && doc?.current_stage_id === 2) ||
+        (isCurrentUserApprover && doc?.current_stage_id === 3);
     
     // Show action panel only if user's role is appropriate for current stage
     const showActionPanel = canActOnCurrentStage && isRoleAppropriateForStage;
@@ -77,7 +91,7 @@ const DocumentReviewView = () => {
 
     useEffect(() => {
         return () => {
-            if (previewUrl) {
+            if (previewUrl?.startsWith('blob:')) {
                 window.URL.revokeObjectURL(previewUrl);
             }
         };
@@ -106,22 +120,25 @@ const DocumentReviewView = () => {
     useEffect(() => {
         if (!doc) return undefined;
 
-        const provider = doc.storage_provider;
-        if (!provider || provider === 'NONE') {
-            setSource({ status: 'idle', file: null, error: null });
+        if (doc.is_local_draft && googleDocUrl) {
+            setSource({ status: 'nonDocx', file: null, error: null });
             return undefined;
         }
 
         let cancelled = false;
         setSource({ status: 'loading', file: null, error: null });
 
-        docService.getDocumentSource(doc.doc_id)
+        docService.getDocumentSource(doc.doc_id, doc.author_id)
             .then((file) => {
                 if (cancelled) return;
                 if (!file) throw new Error('Source file unavailable');
-                // The backend may serve a converted PDF instead of the original
-                // .docx; that cannot be rendered page-by-page client-side.
-                if ((file.type || '').includes('pdf')) {
+                // PDF and DOCX are rendered locally. Other formats use the
+                // archived-preview fallback.
+                const fileName = (file.name || '').toLowerCase();
+                const isPdf = (file.type || '').includes('pdf') || fileName.endsWith('.pdf');
+                const isDocx = fileName.endsWith('.docx') ||
+                    (file.type || '').includes('wordprocessingml');
+                if (!isPdf && !isDocx) {
                     setSource({ status: 'nonDocx', file: null, error: null });
                     return;
                 }
@@ -134,7 +151,7 @@ const DocumentReviewView = () => {
         return () => {
             cancelled = true;
         };
-    }, [doc?.doc_id, doc?.storage_provider]);
+    }, [doc?.doc_id, googleDocUrl]);
 
     useEffect(() => {
         const fetchConfig = async () => {
@@ -194,10 +211,7 @@ const DocumentReviewView = () => {
                                 email: signer.email,
                             })),
                         },
-                        notificationDemo: {
-                            recorded: result.notificationPayloadRecorded,
-                            error: result.notificationPayloadError,
-                        },
+                        notificationRequested: result.notificationRequested,
                     },
                 });
             } catch (error) {
@@ -253,8 +267,6 @@ const DocumentReviewView = () => {
         }
     };
 
-    const clampPercent = (value) => Math.min(96, Math.max(4, value));
-
     const handleDragStart = (signer) => {
         setActiveSigner(signer);
         setDragOverPage(null);
@@ -273,8 +285,14 @@ const DocumentReviewView = () => {
 
         const rect = e.currentTarget.getBoundingClientRect();
         if (!rect.width || !rect.height) return;
-        const x = clampPercent(((e.clientX - rect.left) / rect.width) * 100);
-        const y = clampPercent(((e.clientY - rect.top) / rect.height) * 100);
+        const boxWidth = Math.min(SIGNATURE_BOX_WIDTH_PX, rect.width * 0.34);
+        const boxHeight = SIGNATURE_BOX_HEIGHT_PX;
+        const minX = ((boxWidth / 2 + 8) / rect.width) * 100;
+        const maxX = 100 - minX;
+        const minY = ((boxHeight / 2 + 16) / rect.height) * 100;
+        const maxY = 100 - minY;
+        const x = Math.min(maxX, Math.max(minX, ((e.clientX - rect.left) / rect.width) * 100));
+        const y = Math.min(maxY, Math.max(minY, ((e.clientY - rect.top) / rect.height) * 100));
 
         setSigners(prev => prev.map(s => 
             s.user_id === activeSigner.user_id 
@@ -293,12 +311,26 @@ const DocumentReviewView = () => {
         setShowOriginalPreview(true);
         if (previewUrl) return;
 
+        if (googleDocUrl) {
+            setPreviewUrl(getGoogleDocsPreviewUrl(googleDocUrl));
+            return;
+        }
+
         try {
             const url = await docService.getDocumentPreview(doc.doc_id);
             setPreviewUrl(url);
         } catch (err) {
             setShowOriginalPreview(false);
             alert('Unable to preview document: ' + err.message);
+        }
+    };
+
+    const handleDownloadCopy = async () => {
+        try {
+            await docService.downloadDocument(doc.doc_id, doc);
+        } catch (error) {
+            console.error('Failed to prepare document download:', error);
+            alert(`Unable to download document: ${error.message}`);
         }
     };
 
@@ -313,7 +345,8 @@ const DocumentReviewView = () => {
 
     if (!doc) return <div className="p-8 text-center text-ruby font-bold">Document not found.</div>;
 
-    const isLocalDocument = !!doc.storage_provider && doc.storage_provider !== 'NONE';
+    const hasStoredDocument = !!doc.storage_provider && doc.storage_provider !== 'NONE';
+    const showSourceDocument = hasStoredDocument || source.status !== 'idle';
 
     // Signature layers are mounted inside each real page rectangle so saved
     // x/y percentages correspond to the source document, not the panel.
@@ -355,8 +388,8 @@ const DocumentReviewView = () => {
                         style={{
                             left: `${s.x_pos}%`,
                             top: `${s.y_pos}%`,
-                            width: 'min(160px, 30%)',
-                            aspectRatio: '8 / 3',
+                            width: `min(${SIGNATURE_BOX_WIDTH_PX}px, 34%)`,
+                            height: `${SIGNATURE_BOX_HEIGHT_PX}px`,
                             transform: 'translate(-50%, -50%)',
                             borderColor: color,
                             backgroundColor: `${color}12`,
@@ -429,7 +462,7 @@ const DocumentReviewView = () => {
                 <div className="flex items-center gap-2">
                     {(!isLocalDraft || doc.file) && (
                         <button 
-                            onClick={() => docService.downloadDocument(doc.doc_id)} 
+                            onClick={handleDownloadCopy}
                             className="px-3 py-2 border border-slate-200 rounded-lg text-xs font-bold text-slate-600 hover:bg-slate-50 transition-colors flex items-center gap-1.5 shadow-sm"
                             title="Download Source Document"
                         >
@@ -460,6 +493,7 @@ const DocumentReviewView = () => {
                     >
                         <History size={14} /> View Audit Trail
                     </button>
+                    <ThemeToggle theme={theme} onToggle={onToggleTheme} />
                 </div>
             </header>
 
@@ -488,18 +522,16 @@ const DocumentReviewView = () => {
                 </section>
             )}
 
-            {notificationDemo && (
+            {typeof notificationRequested === 'boolean' && (
                 <div className={cn(
                     "px-6 py-2 text-xs font-medium border-b",
-                    notificationDemo.error
-                        ? "bg-amber-50 border-amber-200 text-amber-800"
-                        : "bg-blue-50 border-blue-100 text-blue-800"
+                    notificationRequested
+                        ? "bg-blue-50 border-blue-100 text-blue-800"
+                        : "bg-amber-50 border-amber-200 text-amber-800"
                 )}>
-                    {notificationDemo.error
-                        ? `Workflow published, but the demo notification payload could not be saved: ${notificationDemo.error}`
-                        : notificationDemo.recorded
-                            ? 'Demo notification payload prepared for reviewers and approvers. No email was sent.'
-                            : 'Workflow published. No notification recipients were configured.'}
+                    {notificationRequested
+                        ? 'Email notification request submitted to the backend. Delivery is not confirmed here.'
+                        : 'Workflow published, but no signer email addresses were available for notification.'}
                 </div>
             )}
 
@@ -521,9 +553,9 @@ const DocumentReviewView = () => {
                         </button>
 
                         {!leftPanelCollapsed ? (
-                            <div className="flex flex-col h-full animate-in fade-in duration-300">
+                            <div className="flex flex-col h-full min-h-0 animate-in fade-in duration-300">
                                 <h3 className="text-[10px] font-black text-slate-400 uppercase tracking-widest mb-4">Workflow Stakeholders</h3>
-                                <div className="space-y-3 flex-1 overflow-y-auto pr-1">
+                                <div className="space-y-3 flex-1 min-h-0 overflow-y-auto overscroll-contain pr-1">
                                     {signers.map(s => (
                                         <div 
                                             key={s.user_id}
@@ -596,11 +628,14 @@ const DocumentReviewView = () => {
                     )}
 
                     {/* Source document pages */}
-                    {isLocalDocument ? (
+                    {showSourceDocument ? (
                         <ReviewDocumentPage
                             file={source.file}
                             sourceStatus={source.status}
-                            previewSrc={previewUrl || `/api/documents/${doc.doc_id}/preview?userId=${currentUserId}`}
+                            sourceError={source.error}
+                            previewSrc={previewUrl || (googleDocUrl
+                                ? getGoogleDocsPreviewUrl(googleDocUrl)
+                                : `/api/documents/${doc.doc_id}/preview?userId=${currentUserId}`)}
                             renderOverlay={renderPageOverlay}
                             documentTitle={doc.title}
                             transactionReference={`#DS-${doc.doc_id}-${new Date(doc.created_at).getFullYear()}`}
@@ -630,10 +665,10 @@ const DocumentReviewView = () => {
 
                                 <h2 className="text-xl font-extrabold text-slate-800 border-b border-slate-200 pb-2 mb-6 uppercase tracking-tight">{doc.title}</h2>
 
-                                {doc.google_doc_url ? (
+                                {googleDocUrl ? (
                                     <div className="w-full flex-1 rounded-lg overflow-hidden border border-slate-200 shadow-inner flex flex-col min-h-[600px]">
                                         <iframe
-                                            src={doc.google_doc_url.replace('/edit','/preview')}
+                                            src={getGoogleDocsPreviewUrl(googleDocUrl)}
                                             className="w-full flex-1 border-0"
                                             title="Google Workspace Document Preview"
                                             allow="autoplay"
@@ -977,21 +1012,21 @@ const DocumentReviewView = () => {
                                                     <FileText size={20} />
                                                 </div>
                                                 <h3 className="font-bold text-slate-800 text-sm mb-1">
-                                                    {doc?.current_stage_id === 1 && currentUserSignerRole === 'Reviewer' ? 'Review Not Started' :
-                                                     currentUserSignerRole === 'Reviewer' && doc?.current_stage_id > 2 ? 'Review Complete' :
-                                                     currentUserSignerRole === 'Approver' && doc?.current_stage_id < 3 ? 'Awaiting Approval Stage' :
+                                                    {doc?.current_stage_id === 1 && isCurrentUserReviewer ? 'Review Not Started' :
+                                                     isCurrentUserReviewer && doc?.current_stage_id > 2 ? 'Review Complete' :
+                                                     isCurrentUserApprover && doc?.current_stage_id < 3 ? 'Awaiting Approval Stage' :
                                                      'Compliance Workflow Active'}
                                                 </h3>
                                                 <p className="text-[10px] text-slate-500 leading-relaxed px-4">
-                                                    {doc?.current_stage_id === 1 && currentUserSignerRole === 'Reviewer' ?
+                                                    {doc?.current_stage_id === 1 && isCurrentUserReviewer ?
                                                         `This document is still in Draft. The author must publish it before review actions are available.${doc.status === 'PENDING_REVIEW' ? ' Its status says Pending Review, but the workflow stage is still Draft.' : ''}` :
-                                                    currentUserSignerRole === 'Reviewer' && doc?.current_stage_id === 2 ?
+                                                    isCurrentUserReviewer && doc?.current_stage_id === 2 ?
                                                         "Review phase is active. Provide your feedback above." :
-                                                    currentUserSignerRole === 'Reviewer' && doc?.current_stage_id > 2 ? 
+                                                    isCurrentUserReviewer && doc?.current_stage_id > 2 ?
                                                         "Your review is complete. Document is now awaiting approval." :
-                                                    currentUserSignerRole === 'Approver' && doc?.current_stage_id === 2 ?
+                                                    isCurrentUserApprover && doc?.current_stage_id === 2 ?
                                                         "Document is currently in review phase. You will be notified when approval is needed." :
-                                                    currentUserSignerRole === 'Approver' && doc?.current_stage_id === 3 ?
+                                                    isCurrentUserApprover && doc?.current_stage_id === 3 ?
                                                         "Approval phase is active. Provide your feedback above." :
                                                     "Workflow transitions are active. Respective role holders will sign next."}
                                                 </p>

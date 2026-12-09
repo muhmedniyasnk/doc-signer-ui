@@ -9,6 +9,12 @@ import { useNavigate } from 'react-router-dom';
 import { cn } from './CommonUI';
 import SignPlacementCanvas from './SignPlacementCanvas';
 import { SIGNER_COLORS } from '../utils/signerColors';
+import { getGoogleDocsPreviewUrl } from '../utils/googleDocs';
+import {
+    DOCUMENT_FILE_ACCEPT,
+    MAX_DOCUMENT_SIZE_BYTES,
+    isSupportedDocumentFile,
+} from '../utils/documentFormats';
 
 const STEPS = [
     { id: 1, label: 'Select Document', hint: 'Title and source file' },
@@ -41,6 +47,7 @@ const SIGN_MODES = [
 const emptyForm = () => ({
     step: 1,
     title: '',
+    description: '',
     file: null,
     reviewers: [],
     approvers: [],
@@ -51,10 +58,46 @@ const emptyForm = () => ({
 
 const getTitleFromFileName = (fileName) => fileName.replace(/\.[^.]+$/, '').replace(/[-_]+/g, ' ');
 
+const isValidEmail = (email) => {
+    const value = email.trim();
+    const [localPart, ...domainParts] = value.split('@');
+    if (!localPart || domainParts.length !== 1 || localPart.length > 64) return false;
+    if (localPart.startsWith('.') || localPart.endsWith('.') || localPart.includes('..')) return false;
+    if (!/^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+$/i.test(localPart)) return false;
+
+    const domainLabels = domainParts[0].split('.');
+    return domainLabels.length > 1 &&
+        domainLabels.every((label) =>
+            label.length <= 63 && /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i.test(label)
+        ) &&
+        /^[a-z]{2,63}$/i.test(domainLabels[domainLabels.length - 1]);
+};
+
+const getUserWorkflowRoles = (user) => {
+    const roleValues = [
+        ...(Array.isArray(user.roles) ? user.roles : String(user.roles || '').split(',')),
+        ...(Array.isArray(user.role_names) ? user.role_names : String(user.role_names || '').split(',')),
+        ...(Array.isArray(user.role_assignments) ? user.role_assignments : []),
+        ...(Array.isArray(user.role) ? user.role : String(user.role || '').split(',')),
+        user.role_name,
+    ].filter(Boolean);
+
+    return [...new Set(roleValues.map((role) => {
+        const roleName = role && typeof role === 'object'
+            ? role.name || role.role_name || role.role || role.label
+            : role;
+        const normalizedRole = String(roleName || '').toLowerCase();
+        if (normalizedRole.includes('review')) return 'Reviewer';
+        if (normalizedRole.includes('approv')) return 'Approver';
+        return null;
+    }).filter(Boolean))];
+};
+
 const UploadModal = ({ isOpen, onClose, onRefresh, initialFile = null }) => {
     const navigate = useNavigate();
     const [step, setStep] = useState(1);
     const [title, setTitle] = useState('');
+    const [description, setDescription] = useState('');
     const [file, setFile] = useState(null);
     const [reviewers, setReviewers] = useState([]);
     const [approvers, setApprovers] = useState([]);
@@ -83,6 +126,7 @@ const UploadModal = ({ isOpen, onClose, onRefresh, initialFile = null }) => {
         const next = emptyForm();
         setStep(next.step);
         setTitle(next.title);
+        setDescription(next.description);
         setFile(next.file);
         setReviewers(next.reviewers);
         setApprovers(next.approvers);
@@ -133,15 +177,17 @@ const UploadModal = ({ isOpen, onClose, onRefresh, initialFile = null }) => {
         setTitle((prev) => prev || getTitleFromFileName(initialFile.name));
     }, [isOpen, initialFile]);
 
-    // In ME_OTHERS mode the author is an approver alongside the selected people.
+    // The author signs independently of their Reviewer/Approver account roles.
+    const currentUser = (() => {
+        try { return JSON.parse(localStorage.getItem('ds_current_user') || '{}'); } catch { return {}; }
+    })();
     const authorId = (localStorage.getItem('sim_user_id') || '1').toString();
-    const meName = (() => {
-        try { return JSON.parse(localStorage.getItem('ds_current_user'))?.full_name; } catch { return null; }
-    })() || users.find((u) => u.user_id.toString() === authorId)?.full_name || 'You';
-    const effectiveReviewers = reviewers;
-    const effectiveApprovers = signMode === 'ME_OTHERS'
-        ? [...new Set([...approvers, authorId])]
-        : approvers;
+    const meName = currentUser.full_name ||
+        users.find((u) => u.user_id.toString() === authorId)?.full_name || 'You';
+    const department = currentUser.dept || '';
+    const authorRecord = users.find((u) => u.user_id?.toString() === authorId);
+    let effectiveReviewers = reviewers;
+    let effectiveApprovers = approvers;
     const resolveSigners = (ids, assignment) => ids.map((id) => {
         const found = users.find((u) => u.user_id.toString() === id);
         return found
@@ -150,7 +196,19 @@ const UploadModal = ({ isOpen, onClose, onRefresh, initialFile = null }) => {
     });
     const selectedReviewerUsers = resolveSigners(effectiveReviewers, 'Reviewer');
     const selectedApproverUsers = resolveSigners(effectiveApprovers, 'Approver');
-    const selectedSigners = [...selectedReviewerUsers, ...selectedApproverUsers];
+    const authorSigner = signMode === 'ME_OTHERS'
+        ? {
+            ...(authorRecord || currentUser),
+            user_id: authorId,
+            full_name: `${meName} (You)`,
+            assignment: 'Signer',
+        }
+        : null;
+    const selectedSigners = [
+        ...(authorSigner ? [authorSigner] : []),
+        ...selectedReviewerUsers,
+        ...selectedApproverUsers,
+    ];
     const notificationRecipients = [...new Map(
         selectedSigners
             .map((signer) => signer.email?.trim())
@@ -177,7 +235,7 @@ const UploadModal = ({ isOpen, onClose, onRefresh, initialFile = null }) => {
     const placedCount = placementBoxes.length;
     const placedPageCount = new Set(placementBoxes.map((box) => box.pageNumber)).size;
     const sourceLabel = sourceType === 'FILE'
-        ? (file?.name || 'Local .docx document')
+        ? (file?.name || 'Local document')
         : (googleUrl || 'Google Doc link');
 
     useEffect(() => {
@@ -230,25 +288,57 @@ const UploadModal = ({ isOpen, onClose, onRefresh, initialFile = null }) => {
         (u) => (u.email || '').toLowerCase() === email.trim().toLowerCase()
     );
 
-    const getSignerSuggestions = (query) => {
-        const normalizedQuery = query.trim().toLowerCase();
+    const normalizeSearchText = (value) => String(value || '')
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^a-z0-9@.\-_ ]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    const getSignerName = (user) => user.full_name || user.name ||
+        [user.first_name, user.last_name].filter(Boolean).join(' ') || '';
+
+    const getSignerSuggestions = (query, field = 'name') => {
+        const normalizedQuery = normalizeSearchText(query);
         if (!normalizedQuery) return [];
 
         return users
             .filter((user) => {
-                const nameMatches = (user.full_name || '').toLowerCase().includes(normalizedQuery);
-                const emailMatches = (user.email || '').toLowerCase().includes(normalizedQuery);
-                const id = user.user_id.toString();
+                const id = String(user.user_id);
                 const alreadyAssigned = reviewers.includes(id)
                     || approvers.includes(id)
                     || (signMode === 'ME_OTHERS' && id === authorId);
-                return (nameMatches || emailMatches) && !alreadyAssigned;
+                const assignedRoles = getUserWorkflowRoles(user);
+                const canFillSelectedRole = assignedRoles.length === 0 || assignedRoles.includes(signerRole);
+                if (alreadyAssigned || !canFillSelectedRole) return false;
+
+                if (field === 'email') {
+                    return normalizeSearchText(user.email).includes(normalizedQuery);
+                }
+
+                const searchableName = normalizeSearchText(getSignerName(user));
+                const nameWords = searchableName.split(' ');
+                return searchableName.includes(normalizedQuery) ||
+                    nameWords.some((word) => word.startsWith(normalizedQuery));
+            })
+            .sort((left, right) => {
+                const leftMatch = normalizeSearchText(field === 'email'
+                    ? left.email
+                    : getSignerName(left));
+                const rightMatch = normalizeSearchText(field === 'email'
+                    ? right.email
+                    : getSignerName(right));
+                const leftExact = leftMatch.startsWith(normalizedQuery) ? 0 : 1;
+                const rightExact = rightMatch.startsWith(normalizedQuery) ? 0 : 1;
+                if (leftExact !== rightExact) return leftExact - rightExact;
+                return leftMatch.localeCompare(rightMatch);
             })
             .slice(0, 5);
     };
 
     const selectSignerSuggestion = (user) => {
-        setSignerName(user.full_name || '');
+        setSignerName(getSignerName(user));
         setSignerEmail(user.email || '');
         setActiveSignerInput(null);
         setAddError('');
@@ -260,7 +350,7 @@ const UploadModal = ({ isOpen, onClose, onRefresh, initialFile = null }) => {
         setActiveSignerInput('email');
         setAddError('');
         const match = findUserByEmail(value);
-        if (match) setSignerName(match.full_name);
+        if (match) setSignerName(getSignerName(match));
     };
 
     const handleAddSigner = () => {
@@ -270,13 +360,18 @@ const UploadModal = ({ isOpen, onClose, onRefresh, initialFile = null }) => {
             setAddError('Enter the signer\'s name.');
             return;
         }
-        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        if (!isValidEmail(email)) {
             setAddError('Enter a valid email address.');
             return;
         }
         const match = findUserByEmail(email);
         if (!match) {
             setAddError(`"${email}" is not a registered user — they need an account before they can sign.`);
+            return;
+        }
+        const assignedRoles = getUserWorkflowRoles(match);
+        if (assignedRoles.length > 0 && !assignedRoles.includes(signerRole)) {
+            setAddError(`${match.full_name} is not assigned the ${signerRole} role.`);
             return;
         }
         const idStr = match.user_id.toString();
@@ -325,7 +420,7 @@ const UploadModal = ({ isOpen, onClose, onRefresh, initialFile = null }) => {
     const handleAddCc = () => {
         const name = ccName.trim();
         const email = ccEmail.trim().toLowerCase();
-        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        if (!isValidEmail(email)) {
             setCcError('Enter a valid email address.');
             return;
         }
@@ -346,11 +441,17 @@ const UploadModal = ({ isOpen, onClose, onRefresh, initialFile = null }) => {
     const validateStep = (currentStep) => {
         if (currentStep === 1) {
             if (!title.trim()) return 'Enter a document title.';
-            if (sourceType === 'FILE' && !file) return 'Select a .docx file.';
+            if (sourceType === 'FILE' && !file) return 'Select a supported document file.';
+            if (sourceType === 'FILE' && file && !isSupportedDocumentFile(file)) {
+                return 'Unsupported file format. Choose PDF, DOC, DOCX, or TXT.';
+            }
+            if (sourceType === 'FILE' && file && file.size > MAX_DOCUMENT_SIZE_BYTES) {
+                return 'The document exceeds the 25MB size limit.';
+            }
             if (sourceType === 'URL' && !googleUrl.trim()) return 'Enter a Google Doc URL.';
         }
         if (currentStep === 2) {
-            if (reviewers.length === 0) return 'Select at least one reviewer.';
+            if (effectiveReviewers.length === 0) return 'Select at least one reviewer.';
             if (effectiveApprovers.length === 0) return 'Select at least one approver.';
             if (effectiveReviewers.some((id) => effectiveApprovers.includes(id))) {
                 return 'Each signer can have only one role. Assign reviewers and approvers to different users.';
@@ -364,22 +465,13 @@ const UploadModal = ({ isOpen, onClose, onRefresh, initialFile = null }) => {
         return '';
     };
 
-    const goNext = () => {
-        const error = validateStep(step);
-        if (error) {
-            setStepError(error);
-            return;
-        }
-        setStepError('');
-        setStep((prev) => Math.min(prev + 1, STEPS.length));
-    };
-
     const goBack = () => {
         setStepError('');
         setStep((prev) => Math.max(prev - 1, 1));
     };
 
-    const goToStep = (target) => {
+    const goToStep = async (target) => {
+        if (loading) return;
         if (target > step) {
             for (let i = step; i < target; i += 1) {
                 const error = validateStep(i);
@@ -388,12 +480,34 @@ const UploadModal = ({ isOpen, onClose, onRefresh, initialFile = null }) => {
                     return;
                 }
             }
+
+            if (step === 1 && sourceType === 'URL') {
+                setLoading(true);
+                setStepError('');
+                try {
+                    const pdfFile = await docService.getGoogleDocPreviewFile(googleUrl.trim(), title);
+                    setFile(pdfFile);
+                    setSourceType('FILE');
+                } catch (error) {
+                    console.error('Failed to fetch Google Docs PDF preview:', error);
+                    setStepError(error.message || 'Could not fetch the Google Doc as a PDF.');
+                    return;
+                } finally {
+                    setLoading(false);
+                }
+            }
         }
         setStepError('');
         setStep(target);
     };
 
+    const goNext = () => goToStep(Math.min(step + 1, STEPS.length));
+
     const handleSubmit = async () => {
+        if (ccList.some((recipient) => !isValidEmail(recipient.email))) {
+            setCcError('Remove invalid CC email addresses before saving.');
+            return;
+        }
         const error = validateStep(1) || validateStep(2) || validateStep(3);
         if (error) {
             setStepError(error);
@@ -405,25 +519,22 @@ const UploadModal = ({ isOpen, onClose, onRefresh, initialFile = null }) => {
             const authorId = localStorage.getItem('sim_user_id') || '1';
             const createPayload = {
                 title,
+                description: description.trim(),
+                department: currentUser.dept || '',
                 author_id: authorId,
+                author_sign_required: signMode === 'ME_OTHERS',
                 reviewers: effectiveReviewers,
                 approvers: effectiveApprovers,
                 file: sourceType === 'FILE' ? file : null,
                 google_doc_url: sourceType === 'URL' ? googleUrl : null,
-                // Notification email extras; the backend stores/uses these only
-                // if it supports them — unknown multipart fields are ignored.
-                cc: ccList.map((c) => c.email),
-                email_subject: notificationSubject,
-                email_message: emailMessage.trim() || null,
-                notification_payload: {
-                    to: notificationRecipients,
-                    cc: ccList.map((recipient) => recipient.email),
-                    subject: notificationSubject,
-                    message: emailMessage.trim() || null,
-                },
+            };
+            const notification = {
+                to: notificationRecipients,
+                cc: ccList.map((recipient) => recipient.email),
+                subject: notificationSubject,
+                message: emailMessage.trim() || `Please review and approve the document: ${title.trim()}`,
             };
             const draftId = `LOCAL-DRAFT-${crypto.randomUUID()}`;
-            const currentUser = JSON.parse(localStorage.getItem('ds_current_user') || '{}');
             const signers = selectedSigners.map((signer) => {
                 const assignment = signer.assignment;
                 const key = `${assignment.toLowerCase()}-${signer.user_id}`;
@@ -442,6 +553,7 @@ const UploadModal = ({ isOpen, onClose, onRefresh, initialFile = null }) => {
                 doc_id: draftId,
                 is_local_draft: true,
                 title,
+                description: description.trim(),
                 author_id: authorId,
                 author_name: currentUser.full_name || 'You',
                 department: currentUser.dept || '',
@@ -452,9 +564,11 @@ const UploadModal = ({ isOpen, onClose, onRefresh, initialFile = null }) => {
                 updated_at: new Date().toISOString(),
                 storage_provider: file ? 'LOCAL_DRAFT' : 'NONE',
                 file: sourceType === 'FILE' ? file : null,
+                google_doc_url: sourceType === 'URL' ? googleUrl.trim() : null,
                 signers,
                 placements,
                 createPayload,
+                notification,
             });
             onRefresh();
             onClose();
@@ -471,7 +585,7 @@ const UploadModal = ({ isOpen, onClose, onRefresh, initialFile = null }) => {
 
     return (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-sm animate-in fade-in duration-200">
-            <div className="bg-white rounded-xl shadow-2xl w-full max-w-3xl max-h-[92vh] overflow-hidden border border-slate-100 animate-in zoom-in-95 duration-200 flex flex-col">
+            <div className="bg-white rounded-xl shadow-2xl w-full max-w-6xl max-h-[92vh] overflow-hidden border border-slate-100 animate-in zoom-in-95 duration-200 flex flex-col">
                 <div className="px-6 py-4 border-b border-slate-100 flex justify-between items-center bg-slate-50/50 shrink-0">
                     <h3 className="text-sm font-bold text-slate-800 flex items-center gap-2 uppercase tracking-wide">
                         <Upload size={16} className="text-primary" /> New Document Intake
@@ -492,6 +606,7 @@ const UploadModal = ({ isOpen, onClose, onRefresh, initialFile = null }) => {
                                             <button
                                                 type="button"
                                                 onClick={() => goToStep(item.id)}
+                                                disabled={loading}
                                                 className="flex flex-col items-center text-center w-full group"
                                             >
                                                 <span
@@ -535,7 +650,7 @@ const UploadModal = ({ isOpen, onClose, onRefresh, initialFile = null }) => {
                                 <div className="space-y-5 animate-in fade-in duration-200">
                                     <div>
                                         <h4 className="text-sm font-bold text-slate-800">Select Document</h4>
-                                        <p className="text-xs text-slate-500 mt-1">Add a title and choose a local .docx file or a Google Doc link.</p>
+                                        <p className="text-xs text-slate-500 mt-1">Add a title and choose a PDF, DOC, DOCX, or TXT file or a Google Doc link.</p>
                                     </div>
 
                                     <div className="flex bg-slate-100 p-1 rounded-lg">
@@ -546,7 +661,7 @@ const UploadModal = ({ isOpen, onClose, onRefresh, initialFile = null }) => {
                                                 sourceType === 'FILE' ? 'bg-white shadow-sm text-primary' : 'text-slate-400 hover:text-slate-600'
                                             }`}
                                         >
-                                            Local Document (.docx)
+                                            Local Document
                                         </button>
                                         <button
                                             type="button"
@@ -570,23 +685,45 @@ const UploadModal = ({ isOpen, onClose, onRefresh, initialFile = null }) => {
                                         />
                                     </div>
 
+                                    <div>
+                                        <label className="text-[9px] font-black text-slate-400 uppercase tracking-widest block mb-1.5">Description</label>
+                                        <textarea
+                                            value={description}
+                                            onChange={(e) => setDescription(e.target.value)}
+                                            rows={3}
+                                            placeholder="What is this document for?"
+                                            className="w-full px-3 py-2 border border-slate-200 rounded-lg focus:ring-4 focus:ring-primary/5 focus:border-primary/50 focus:outline-none transition-all text-xs font-medium text-slate-700 resize-y"
+                                        />
+                                    </div>
+
                                     {sourceType === 'FILE' ? (
                                         <div>
                                             <label className="text-[9px] font-black text-slate-400 uppercase tracking-widest block mb-1.5">Source Document</label>
                                             <div className="border-2 border-dashed border-slate-200 rounded-lg p-8 flex flex-col items-center justify-center bg-slate-50/50 hover:bg-slate-50 transition-colors relative cursor-pointer group">
                                                 <input
                                                     type="file"
-                                                    accept=".docx"
+                                                    accept={DOCUMENT_FILE_ACCEPT}
                                                     onChange={(e) => {
                                                         const selectedFile = e.target.files?.[0];
                                                         if (!selectedFile) return;
+                                                        if (!isSupportedDocumentFile(selectedFile)) {
+                                                            setStepError('Unsupported file format. Choose PDF, DOC, DOCX, or TXT.');
+                                                            e.target.value = '';
+                                                            return;
+                                                        }
+                                                        if (selectedFile.size > MAX_DOCUMENT_SIZE_BYTES) {
+                                                            setStepError('The document exceeds the 25MB size limit.');
+                                                            e.target.value = '';
+                                                            return;
+                                                        }
+                                                        setStepError('');
                                                         setFile(selectedFile);
                                                         setTitle(getTitleFromFileName(selectedFile.name));
                                                     }}
                                                     className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
                                                 />
                                                 <Upload size={24} className="text-slate-400 group-hover:text-primary transition-colors mb-2" />
-                                                <span className="text-xs font-bold text-slate-700">Choose .docx file</span>
+                                                <span className="text-xs font-bold text-slate-700">Choose PDF, DOC, DOCX, or TXT</span>
                                                 <span className="text-[9px] text-slate-400 mt-1 uppercase tracking-wider font-semibold">Max limit 25MB</span>
                                             </div>
                                             {file && (
@@ -649,7 +786,7 @@ const UploadModal = ({ isOpen, onClose, onRefresh, initialFile = null }) => {
                                         <h4 className="text-sm font-bold text-slate-800">Select Reviewers & Approvers</h4>
                                         <p className="text-xs text-slate-500 mt-1">
                                             {signMode === 'ME_OTHERS'
-                                                ? 'Add who else signs — name, email and role. You will also sign as an approver.'
+                                                ? 'Add the other reviewers and approvers. You will also sign as a Signer.'
                                                 : 'Add each signer by name, email and role — at least one reviewer and one approver.'}
                                         </p>
                                     </div>
@@ -658,13 +795,24 @@ const UploadModal = ({ isOpen, onClose, onRefresh, initialFile = null }) => {
                                         <div className="border border-primary/20 bg-primary/5 rounded-lg p-3 flex items-center gap-2.5">
                                             <Info size={14} className="text-primary shrink-0" />
                                             <p className="text-[10px] text-slate-600 font-medium">
-                                                <strong className="text-slate-800">{meName}</strong> (you) will also sign, as an approver, in addition to the people added below.
+                                                <strong className="text-slate-800">{meName}</strong> (you) will be added as a Signer, independently of your Reviewer or Approver roles.
                                             </p>
                                         </div>
                                     )}
 
                                     <div className="border border-slate-200 rounded-lg p-3.5 bg-slate-50/30 space-y-3">
-                                        <div className="grid grid-cols-1 sm:grid-cols-[1fr_1fr_130px_auto] gap-2 items-end">
+                                        <div className="grid grid-cols-1 sm:grid-cols-[130px_1fr_1fr_auto] gap-2 items-end">
+                                            <div>
+                                                <label className="text-[9px] font-black text-slate-400 uppercase tracking-widest block mb-1.5">Role</label>
+                                                <select
+                                                    value={signerRole}
+                                                    onChange={(e) => setSignerRole(e.target.value)}
+                                                    className="w-full px-2.5 py-2 border border-slate-200 bg-white rounded-lg focus:ring-4 focus:ring-primary/5 focus:border-primary/50 focus:outline-none transition-all text-xs font-bold text-slate-700"
+                                                >
+                                                    <option value="Reviewer">Reviewer</option>
+                                                    <option value="Approver">Approver</option>
+                                                </select>
+                                            </div>
                                             <div className="relative">
                                                 <label className="text-[9px] font-black text-slate-400 uppercase tracking-widest block mb-1.5">Name</label>
                                                 <input
@@ -681,9 +829,9 @@ const UploadModal = ({ isOpen, onClose, onRefresh, initialFile = null }) => {
                                                     placeholder="e.g. Clara Singh"
                                                     className="w-full px-3 py-2 border border-slate-200 bg-white rounded-lg focus:ring-4 focus:ring-primary/5 focus:border-primary/50 focus:outline-none transition-all text-xs font-medium text-slate-700"
                                                 />
-                                                {activeSignerInput === 'name' && getSignerSuggestions(signerName).length > 0 && (
+                                                {activeSignerInput === 'name' && getSignerSuggestions(signerName, 'name').length > 0 && (
                                                     <div className="absolute z-20 top-full mt-1 w-full overflow-hidden rounded-lg border border-slate-200 bg-white shadow-lg">
-                                                        {getSignerSuggestions(signerName).map((user) => (
+                                                        {getSignerSuggestions(signerName, 'name').map((user) => (
                                                             <button
                                                                 key={user.user_id}
                                                                 type="button"
@@ -693,6 +841,11 @@ const UploadModal = ({ isOpen, onClose, onRefresh, initialFile = null }) => {
                                                             >
                                                                 <span className="block text-xs font-semibold text-slate-700">{user.full_name}</span>
                                                                 <span className="block text-[10px] text-slate-400">{user.email}</span>
+                                                                {getUserWorkflowRoles(user).length > 0 && (
+                                                                    <span className="block text-[9px] font-semibold text-primary">
+                                                                        {getUserWorkflowRoles(user).join(' · ')}
+                                                                    </span>
+                                                                )}
                                                             </button>
                                                         ))}
                                                     </div>
@@ -710,9 +863,9 @@ const UploadModal = ({ isOpen, onClose, onRefresh, initialFile = null }) => {
                                                     placeholder="name@docsigner.corp"
                                                     className="w-full px-3 py-2 border border-slate-200 bg-white rounded-lg focus:ring-4 focus:ring-primary/5 focus:border-primary/50 focus:outline-none transition-all text-xs font-medium text-slate-700"
                                                 />
-                                                {activeSignerInput === 'email' && getSignerSuggestions(signerEmail).length > 0 && (
+                                                {activeSignerInput === 'email' && getSignerSuggestions(signerEmail, 'email').length > 0 && (
                                                     <div className="absolute z-20 top-full mt-1 w-full overflow-hidden rounded-lg border border-slate-200 bg-white shadow-lg">
-                                                        {getSignerSuggestions(signerEmail).map((user) => (
+                                                        {getSignerSuggestions(signerEmail, 'email').map((user) => (
                                                             <button
                                                                 key={user.user_id}
                                                                 type="button"
@@ -722,21 +875,15 @@ const UploadModal = ({ isOpen, onClose, onRefresh, initialFile = null }) => {
                                                             >
                                                                 <span className="block text-xs font-semibold text-slate-700">{user.full_name}</span>
                                                                 <span className="block text-[10px] text-slate-400">{user.email}</span>
+                                                                {getUserWorkflowRoles(user).length > 0 && (
+                                                                    <span className="block text-[9px] font-semibold text-primary">
+                                                                        {getUserWorkflowRoles(user).join(' · ')}
+                                                                    </span>
+                                                                )}
                                                             </button>
                                                         ))}
                                                     </div>
                                                 )}
-                                            </div>
-                                            <div>
-                                                <label className="text-[9px] font-black text-slate-400 uppercase tracking-widest block mb-1.5">Role</label>
-                                                <select
-                                                    value={signerRole}
-                                                    onChange={(e) => setSignerRole(e.target.value)}
-                                                    className="w-full px-2.5 py-2 border border-slate-200 bg-white rounded-lg focus:ring-4 focus:ring-primary/5 focus:border-primary/50 focus:outline-none transition-all text-xs font-bold text-slate-700"
-                                                >
-                                                    <option value="Reviewer">Reviewer</option>
-                                                    <option value="Approver">Approver</option>
-                                                </select>
                                             </div>
                                             <button
                                                 type="button"
@@ -750,7 +897,7 @@ const UploadModal = ({ isOpen, onClose, onRefresh, initialFile = null }) => {
                                             <p className="text-[10px] font-semibold text-ruby">{addError}</p>
                                         )}
                                         <p className="text-[9px] text-slate-400 font-medium">
-                                            Type a name or email to see registered users, then choose the workflow role. Each user can have only one role.
+                                            Suggestions reflect each user&apos;s assigned workflow roles. Each user can have only one role per document.
                                         </p>
                                     </div>
 
@@ -769,14 +916,16 @@ const UploadModal = ({ isOpen, onClose, onRefresh, initialFile = null }) => {
                                                         <span className={`text-[8px] font-black uppercase tracking-wider ${signer.assignment === 'Approver' ? 'text-emerald' : 'text-primary'}`}>
                                                             {signer.assignment}
                                                         </span>
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => handleRemoveSigner(signer)}
-                                                            title="Remove signer"
-                                                            className="p-0.5 rounded-full text-slate-400 hover:text-ruby hover:bg-ruby/10 transition-colors"
-                                                        >
-                                                            <X size={11} />
-                                                        </button>
+                                                        {signer.assignment !== 'Signer' && (
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => handleRemoveSigner(signer)}
+                                                                title="Remove signer"
+                                                                className="p-0.5 rounded-full text-slate-400 hover:text-ruby hover:bg-ruby/10 transition-colors"
+                                                            >
+                                                                <X size={11} />
+                                                            </button>
+                                                        )}
                                                     </span>
                                                 ))}
                                             </div>
@@ -883,6 +1032,7 @@ const UploadModal = ({ isOpen, onClose, onRefresh, initialFile = null }) => {
                                             title={title}
                                             sourceLabel={sourceLabel}
                                             file={sourceType === 'FILE' ? file : null}
+                                            previewUrl={sourceType === 'URL' ? getGoogleDocsPreviewUrl(googleUrl) : ''}
                                             boxes={placementBoxes}
                                             onMove={movePlacement}
                                             onRemove={removePlacement}
@@ -906,6 +1056,8 @@ const UploadModal = ({ isOpen, onClose, onRefresh, initialFile = null }) => {
                                         <div className="border border-slate-200 rounded-lg p-4 bg-slate-50/40">
                                             <p className="text-[9px] font-black text-slate-400 uppercase tracking-widest mb-2">Document</p>
                                             <p className="text-sm font-bold text-slate-800 break-words">{title || 'Untitled'}</p>
+                                            {description && <p className="text-[11px] text-slate-500 mt-1 break-words">{description}</p>}
+                                            {department && <p className="text-[10px] text-slate-500 mt-1">{department}</p>}
                                             <p className="text-[11px] text-slate-500 mt-1 flex items-center gap-1 min-w-0">
                                                 <FileText size={12} className="shrink-0" />
                                                 <span className="truncate">
@@ -1046,6 +1198,7 @@ const UploadModal = ({ isOpen, onClose, onRefresh, initialFile = null }) => {
                                                 title={title}
                                                 sourceLabel={sourceLabel}
                                                 file={sourceType === 'FILE' ? file : null}
+                                                previewUrl={sourceType === 'URL' ? getGoogleDocsPreviewUrl(googleUrl) : ''}
                                                 boxes={placementBoxes}
                                                 compact
                                                 interactive={false}
@@ -1072,8 +1225,8 @@ const UploadModal = ({ isOpen, onClose, onRefresh, initialFile = null }) => {
                                     <p className="text-[11px] font-semibold text-ruby max-w-[220px] text-right">{stepError}</p>
                                 )}
                                 {step < STEPS.length ? (
-                                    <button type="button" onClick={goNext} className="btn-primary h-10 text-xs">
-                                        Next <ArrowRight size={14} />
+                                    <button type="button" onClick={goNext} disabled={loading} className="btn-primary h-10 text-xs disabled:opacity-50">
+                                        {loading ? 'Fetching PDF...' : <>Next <ArrowRight size={14} /></>}
                                     </button>
                                 ) : (
                                     <button

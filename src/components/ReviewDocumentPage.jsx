@@ -2,8 +2,11 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AlertTriangle, FileX, Loader2 } from 'lucide-react';
 import { cn } from './CommonUI';
 import { useDocxPage } from '../utils/useDocxPage';
+import { usePdfPage } from '../utils/usePdfPage';
+import { isDocxFile, isPdfFile } from '../utils/documentFormats';
+import { isGoogleDocsPreviewUrl } from '../utils/googleDocs';
 
-const MAX_SCALE = 1.15;
+const MAX_SCALE = 1.25;
 
 const DocxPage = ({ page, pageNumber, pageCount, scale, renderOverlay }) => {
     const width = Math.round(page.pageSize.width * scale);
@@ -41,6 +44,35 @@ const DocxPage = ({ page, pageNumber, pageCount, scale, renderOverlay }) => {
     );
 };
 
+const PdfPage = ({ page, pageNumber, pageCount, scale, renderOverlay }) => {
+    const width = Math.round(page.pageSize.width * scale);
+    const height = Math.round(page.pageSize.height * scale);
+
+    return (
+        <div className="relative mx-auto" data-pdf-review-page={pageNumber} style={{ width, height }}>
+            <div
+                className="absolute left-0 top-0 origin-top-left overflow-hidden rounded-[3px] bg-white shadow-[0_24px_60px_-24px_rgba(15,23,42,0.5)] ring-1 ring-slate-900/10"
+                style={{
+                    width: page.pageSize.width,
+                    height: page.pageSize.height,
+                    transform: `scale(${scale || 0.0001})`,
+                }}
+            >
+                <img
+                    src={page.imageUrl}
+                    alt={`PDF document page ${pageNumber}`}
+                    draggable="false"
+                    className="block h-full w-full object-fill"
+                />
+            </div>
+            <div className="absolute inset-0 z-10">{renderOverlay?.(pageNumber)}</div>
+            <span className="pointer-events-none absolute bottom-2 right-2 z-30 rounded bg-slate-900/60 px-2 py-0.5 text-[8px] font-bold uppercase tracking-wider text-white shadow-sm">
+                Page {pageNumber} of {pageCount}
+            </span>
+        </div>
+    );
+};
+
 /**
  * Every page of a stored document, rendered from the original .docx.
  * Overlays are mounted inside each real page rectangle, so percentage coordinates
@@ -49,19 +81,31 @@ const DocxPage = ({ page, pageNumber, pageCount, scale, renderOverlay }) => {
 const ReviewDocumentPage = ({
     file = null,
     sourceStatus = 'idle',
+    sourceError = null,
     previewSrc = '',
     className = '',
     renderOverlay,
     documentTitle = 'Document',
     transactionReference = '',
 }) => {
-    const docx = useDocxPage(sourceStatus === 'ready' ? file : null);
-    const surfaceRef = useRef(null);
+    const docx = useDocxPage(sourceStatus === 'ready' && isDocxFile(file) ? file : null);
+    const pdf = usePdfPage(sourceStatus === 'ready' && isPdfFile(file) ? file : null);
+    const pagesSurfaceRef = useRef(null);
     const [surfaceWidth, setSurfaceWidth] = useState(0);
     const [previewState, setPreviewState] = useState('checking');
 
+    const isPdf = isPdfFile(file);
+    const hasGoogleDocsPreview = isGoogleDocsPreviewUrl(previewSrc);
+    const renderedDocument = isPdf ? pdf : docx;
+    const isReady = sourceStatus === 'ready' && renderedDocument.status === 'ready' && renderedDocument.pageCount > 0;
+    const sourceMissing = sourceStatus === 'unavailable';
+    const isFallback =
+        sourceMissing ||
+        sourceStatus === 'nonDocx' ||
+        (sourceStatus === 'ready' && renderedDocument.status === 'error');
+
     useEffect(() => {
-        const element = surfaceRef.current;
+        const element = pagesSurfaceRef.current;
         if (!element) return undefined;
 
         const update = () => setSurfaceWidth(element.clientWidth);
@@ -71,14 +115,7 @@ const ReviewDocumentPage = ({
         const observer = new ResizeObserver(update);
         observer.observe(element);
         return () => observer.disconnect();
-    }, []);
-
-    const isReady = sourceStatus === 'ready' && docx.status === 'ready' && docx.pageCount > 0;
-    const sourceMissing = sourceStatus === 'unavailable';
-    const isFallback =
-        sourceMissing ||
-        sourceStatus === 'nonDocx' ||
-        (sourceStatus === 'ready' && docx.status === 'error');
+    }, [isReady, renderedDocument.pageCount]);
 
     // The archived-preview iframe must never render a raw error page, so probe
     // the preview URL first and only mount the iframe when it serves a displayable document.
@@ -93,6 +130,10 @@ const ReviewDocumentPage = ({
             setPreviewState('ready');
             return undefined;
         }
+        if (hasGoogleDocsPreview) {
+            setPreviewState('ready');
+            return undefined;
+        }
         let cancelled = false;
         setPreviewState('checking');
         fetch(previewSrc, { method: 'HEAD' })
@@ -104,7 +145,10 @@ const ReviewDocumentPage = ({
                 }
                 const type = (response.headers.get('content-type') || '').toLowerCase();
                 const displayable =
-                    type.includes('pdf') || type.startsWith('text/html') || type.startsWith('image/');
+                    type.includes('pdf') ||
+                    type.startsWith('text/html') ||
+                    type.startsWith('text/plain') ||
+                    type.startsWith('image/');
                 setPreviewState(displayable ? 'ready' : 'unsupported');
             })
             .catch(() => {
@@ -113,15 +157,17 @@ const ReviewDocumentPage = ({
         return () => {
             cancelled = true;
         };
-    }, [isFallback, previewSrc]);
+    }, [hasGoogleDocsPreview, isFallback, previewSrc]);
 
     const fallbackBanner = {
         checking: sourceMissing
             ? 'Source file unavailable — checking for archived preview'
             : 'Checking archived preview',
-        ready: sourceMissing
-            ? 'Source file unavailable — showing archived preview'
-            : 'Showing archived preview — source is not a .docx',
+        ready: hasGoogleDocsPreview
+            ? 'Showing Google Docs preview'
+            : sourceMissing
+                ? 'Source file unavailable — showing archived preview'
+                : 'Showing archived preview — source is not a .docx',
         missing: sourceMissing
             ? 'Source file unavailable — no archived preview on record'
             : 'Archived preview not available',
@@ -130,20 +176,23 @@ const ReviewDocumentPage = ({
 
     const pageScales = useMemo(() => {
         if (!isReady || !surfaceWidth) return [];
-        return docx.pages.map((page) => Math.min(surfaceWidth / page.pageSize.width, MAX_SCALE));
-    }, [isReady, surfaceWidth, docx.pages]);
+        return renderedDocument.pages.map((page) => Math.min(surfaceWidth / page.pageSize.width, MAX_SCALE));
+    }, [isReady, surfaceWidth, renderedDocument.pages]);
 
     const statusChip = isReady
-        ? { label: `Original .docx · ${docx.pageCount} ${docx.pageCount === 1 ? 'page' : 'pages'}`, className: 'bg-emerald/10 text-emerald border-emerald/20' }
+        ? {
+            label: `Original ${isPdf ? 'PDF' : 'DOCX'} · ${renderedDocument.pageCount} ${renderedDocument.pageCount === 1 ? 'page' : 'pages'}`,
+            className: 'bg-emerald/10 text-emerald border-emerald/20',
+        }
         : isFallback
-            ? { label: 'Archived preview', className: 'bg-amber-50 text-amber-700 border-amber-200' }
+            ? { label: hasGoogleDocsPreview ? 'Google Docs preview' : 'Archived preview', className: 'bg-amber-50 text-amber-700 border-amber-200' }
             : { label: 'Preparing pages', className: 'bg-slate-100 text-slate-500 border-slate-200' };
 
     return (
         <div className={cn('flex w-full max-w-4xl shrink-0 flex-col gap-3', className)}>
             <div
-                ref={surfaceRef}
                 className="w-full border border-slate-300 bg-white px-10 py-8 shadow-[0_24px_60px_-24px_rgba(15,23,42,0.28)] md:px-14 md:py-10"
+                data-theme-surface="document"
             >
                 <header className="mb-5">
                     <div className="flex items-start justify-between gap-6">
@@ -176,17 +225,28 @@ const ReviewDocumentPage = ({
                 </div>
 
                 {isReady ? (
-                    <div className="flex flex-col gap-5">
-                        {docx.pages.map((page, index) => (
-                            <DocxPage
-                                key={index}
-                                page={page}
-                                pageNumber={index + 1}
-                                pageCount={docx.pageCount}
-                                scale={pageScales[index] || 0}
-                                renderOverlay={renderOverlay}
-                            />
-                        ))}
+                    <div ref={pagesSurfaceRef} className="flex flex-col gap-5">
+                        {renderedDocument.pages.map((page, index) =>
+                            isPdf ? (
+                                <PdfPage
+                                    key={index}
+                                    page={page}
+                                    pageNumber={index + 1}
+                                    pageCount={renderedDocument.pageCount}
+                                    scale={pageScales[index] || 0}
+                                    renderOverlay={renderOverlay}
+                                />
+                            ) : (
+                                <DocxPage
+                                    key={index}
+                                    page={page}
+                                    pageNumber={index + 1}
+                                    pageCount={renderedDocument.pageCount}
+                                    scale={pageScales[index] || 0}
+                                    renderOverlay={renderOverlay}
+                                />
+                            )
+                        )}
                     </div>
                 ) : isFallback ? (
                     <div className="relative aspect-[8.5/11] w-full overflow-hidden rounded-lg border border-slate-200 bg-slate-50 shadow-xl">
@@ -222,7 +282,7 @@ const ReviewDocumentPage = ({
                                                 {previewState === 'unsupported'
                                                     ? 'The archived preview is not in a format that can be shown inline.'
                                                     : sourceMissing
-                                                        ? 'The original file was not found in storage, so no preview can be shown. You can still place signature boxes on this outline.'
+                                                        ? `The original file could not be loaded${sourceError?.message ? ` (${sourceError.message})` : ''}. You can still place signature boxes on this outline.`
                                                         : 'No archived preview could be loaded. You can still place signature boxes on this outline.'}
                                             </p>
                                         </>

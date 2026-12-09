@@ -5,7 +5,7 @@ import {
 import { docService } from '../services/docService';
 
 const AdminManagementView = () => {
-    const [activeTab, setActiveTab] = useState('config'); // config, users, departments
+    const [activeTab, setActiveTab] = useState('config'); // config, users, departments, roles
     const [users, setUsers] = useState([]);
     const [departments, setDepartments] = useState([]);
     const [roles, setRoles] = useState([]);
@@ -13,6 +13,12 @@ const AdminManagementView = () => {
     const [searchTerm, setSearchTerm] = useState('');
     const [editingUser, setEditingUser] = useState(null);
     const [isCreateUserOpen, setIsCreateUserOpen] = useState(false);
+    const [isCreateRoleOpen, setIsCreateRoleOpen] = useState(false);
+    const [roleForm, setRoleForm] = useState({
+        role_name: '',
+        description: '',
+        permissionIds: '',
+    });
     const [createForm, setCreateForm] = useState({
         full_name: '',
         email: '',
@@ -22,6 +28,8 @@ const AdminManagementView = () => {
     });
     const [creatingUser, setCreatingUser] = useState(false);
     const [createError, setCreateError] = useState('');
+    const [creatingRole, setCreatingRole] = useState(false);
+    const [createRoleError, setCreateRoleError] = useState('');
     const [editForm, setEditForm] = useState({
         dept_id: '',
         role_ids: [],
@@ -30,6 +38,7 @@ const AdminManagementView = () => {
     const [editError, setEditError] = useState('');
     const [deletingUserId, setDeletingUserId] = useState(null);
     const [userActionError, setUserActionError] = useState('');
+    const [roleActionError, setRoleActionError] = useState('');
     
     // Config states
     const [emailNotif, setEmailNotif] = useState(true);
@@ -98,6 +107,50 @@ const AdminManagementView = () => {
             setCreateError(error.message || 'Could not create this account.');
         } finally {
             setCreatingUser(false);
+        }
+    };
+
+    const handleCreateRole = async (event) => {
+        event.preventDefault();
+        const roleName = roleForm.role_name.trim();
+        const description = roleForm.description.trim();
+        const permissionTokens = roleForm.permissionIds.split(',').map((value) => value.trim()).filter(Boolean);
+        const permissionIds = permissionTokens.map(Number);
+
+        if (!roleName || !description ||
+            !permissionIds.every((permissionId) => Number.isSafeInteger(permissionId) && permissionId > 0)) {
+            setCreateRoleError('Enter a role name and description, and use only positive permission IDs.');
+            return;
+        }
+        if (roles.some((role) =>
+            String(role.name || role.role_name || role.role || '').trim().toLowerCase() === roleName.toLowerCase()
+        )) {
+            setCreateRoleError('A role with this name already exists.');
+            return;
+        }
+
+        setCreatingRole(true);
+        setCreateRoleError('');
+        try {
+            await docService.createRole({
+                role_name: roleName,
+                description,
+                permissionIds: [...new Set(permissionIds)],
+            });
+            setRoleForm({ role_name: '', description: '', permissionIds: '' });
+            setIsCreateRoleOpen(false);
+            try {
+                setRoles(await docService.getRoles());
+                setRoleActionError('');
+            } catch (refreshError) {
+                console.error('Role was created, but the role list could not be refreshed:', refreshError);
+                setRoleActionError(`Role created, but roles could not refresh. ${refreshError.message}`);
+            }
+        } catch (error) {
+            console.error('Failed to create role:', error);
+            setCreateRoleError(error.message || 'Could not create this role.');
+        } finally {
+            setCreatingRole(false);
         }
     };
 
@@ -189,12 +242,20 @@ const AdminManagementView = () => {
                         dept_id: userData.dept_id,
                         department: selectedDepartment?.name || user.department,
                         role_ids: roleIds,
+                        roles: selectedRoleNames,
                         role_id: roleIds[0],
                         role: selectedRoleNames.join(', '),
                     }
                     : user
             ));
             setEditingUser(null);
+            setUserActionError('');
+            try {
+                setUsers(await docService.getUsers());
+            } catch (refreshError) {
+                console.error('User was updated, but the directory could not be refreshed:', refreshError);
+                setUserActionError(`User updated, but the directory could not refresh. ${refreshError.message}`);
+            }
         } catch (error) {
             console.error('Failed to update user:', error);
             setEditError(error.message || 'Could not update this account.');
@@ -240,14 +301,44 @@ const AdminManagementView = () => {
         d.name.toLowerCase().includes(searchTerm.toLowerCase())
     );
 
+    const filteredRoles = roles.filter((role) => {
+        const roleName = role.name || role.role_name || role.role || '';
+        const description = role.description || '';
+        return `${roleName} ${description}`.toLowerCase().includes(searchTerm.toLowerCase());
+    });
+
     const selectedRoleNames = roles
         .filter((role) => createForm.role_ids.includes(String(role.role_id ?? role.id)))
         .map((role) => role.name || role.role_name || role.role);
 
+    const getUserRoleNames = (user) => {
+        const assignedRoles = Array.isArray(user.roles)
+            ? user.roles
+            : Array.isArray(user.role_ids)
+                ? user.role_ids
+                : String(user.role || '').split(',').map((roleName) => roleName.trim()).filter(Boolean);
+
+        return assignedRoles.map((assignedRole) => {
+            if (assignedRole && typeof assignedRole === 'object') {
+                return assignedRole.name || assignedRole.role_name || assignedRole.role ||
+                    roles.find((role) =>
+                        String(role.role_id ?? role.id) ===
+                        String(assignedRole.role_id ?? assignedRole.id)
+                    )?.name;
+            }
+            const matchingRole = roles.find((role) =>
+                String(role.role_id ?? role.id) === String(assignedRole)
+            );
+            return matchingRole
+                ? matchingRole.name || matchingRole.role_name || matchingRole.role
+                : assignedRole;
+        }).filter(Boolean);
+    };
+
     const TabButton = ({ id, label, icon: Icon }) => (
         <button
             onClick={() => { setActiveTab(id); setSearchTerm(''); }}
-            className={`flex items-center gap-2 px-5 py-3 border-b-2 font-bold text-xs uppercase tracking-wider transition-all select-none ${
+            className={`flex shrink-0 items-center gap-2 px-5 py-3 border-b-2 font-bold text-xs uppercase tracking-wider transition-all select-none whitespace-nowrap ${
                 activeTab === id
                     ? 'border-primary text-primary font-semibold'
                     : 'border-transparent text-slate-400 hover:text-slate-600'
@@ -303,10 +394,11 @@ const AdminManagementView = () => {
             <div className="flex-1 overflow-y-auto p-8 space-y-6">
                 
                 {/* Tabs selection */}
-                <div className="flex border-b border-slate-200 bg-white rounded-lg shadow-sm px-4 select-none">
+                <div className="flex overflow-x-auto border-b border-slate-200 bg-white rounded-lg shadow-sm px-4 select-none">
                     <TabButton id="config" label="System Configuration" icon={Settings} />
                     <TabButton id="users" label="User Directory" icon={Users} />
                     <TabButton id="departments" label="Departments" icon={Building2} />
+                    <TabButton id="roles" label="Roles" icon={ShieldCheck} />
                 </div>
 
                 {/* Simulated Content */}
@@ -442,13 +534,20 @@ const AdminManagementView = () => {
                                                 <span className="text-xs text-slate-650 font-semibold">{user.department}</span>
                                             </td>
                                             <td className="px-6 py-3.5">
-                                                <span className={`px-2.5 py-0.5 text-[9px] font-black uppercase tracking-wider border rounded-full ${
-                                                    user.role === 'Admin'
-                                                        ? 'bg-ruby/5 border-ruby/25 text-ruby'
-                                                        : 'bg-primary/5 border-primary/20 text-primary'
-                                                }`}>
-                                                    {user.role}
-                                                </span>
+                                                <div className="flex flex-wrap gap-1">
+                                                    {getUserRoleNames(user).map((roleName) => (
+                                                        <span
+                                                            key={roleName}
+                                                            className={`px-2.5 py-0.5 text-[9px] font-black uppercase tracking-wider border rounded-full ${
+                                                                roleName.toLowerCase() === 'admin'
+                                                                    ? 'bg-ruby/5 border-ruby/25 text-ruby'
+                                                                    : 'bg-primary/5 border-primary/20 text-primary'
+                                                            }`}
+                                                        >
+                                                            {roleName}
+                                                        </span>
+                                                    ))}
+                                                </div>
                                             </td>
                                             <td className="px-6 py-3.5 text-right">
                                                 <div className="flex justify-end gap-1 opacity-20 group-hover:opacity-100 transition-opacity">
@@ -546,6 +645,91 @@ const AdminManagementView = () => {
                                             </td>
                                         </tr>
                                     ))}
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                )}
+
+                {activeTab === 'roles' && (
+                    <div className="bg-white border border-slate-100 rounded-lg shadow-sm overflow-hidden select-none animate-in fade-in duration-300 flex flex-col">
+                        <div className="px-6 py-4.5 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-slate-50/50">
+                            <h2 className="text-xs font-bold text-slate-500 uppercase tracking-widest flex items-center gap-2">
+                                <ShieldCheck size={14} className="text-slate-400" />
+                                Workflow Roles
+                            </h2>
+                            <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                                <div className="relative">
+                                    <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-450" size={14} />
+                                    <input
+                                        type="text"
+                                        value={searchTerm}
+                                        onChange={(event) => setSearchTerm(event.target.value)}
+                                        placeholder="Filter roles..."
+                                        className="pl-9 pr-4 py-1.5 border border-slate-200 rounded-lg text-xs w-full sm:w-60 focus:outline-none focus:border-primary/50 focus:ring-4 focus:ring-primary/5 transition-all font-medium bg-white"
+                                    />
+                                </div>
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        setCreateRoleError('');
+                                        setIsCreateRoleOpen(true);
+                                    }}
+                                    className="inline-flex items-center justify-center gap-2 rounded-lg bg-primary px-4 py-2 text-xs font-bold text-white transition-colors hover:bg-primary/95"
+                                >
+                                    <PlusCircle size={15} /> Create Role
+                                </button>
+                            </div>
+                        </div>
+                        {roleActionError && (
+                            <p role="alert" className="border-b border-ruby/10 bg-ruby/5 px-6 py-3 text-xs font-medium text-ruby">
+                                {roleActionError}
+                            </p>
+                        )}
+                        <div className="overflow-x-auto">
+                            <table className="w-full text-left border-collapse">
+                                <thead>
+                                    <tr className="bg-slate-50/20 text-slate-400 font-bold uppercase tracking-wider text-[9px] border-b border-slate-100">
+                                        <th className="px-6 py-3.5">Role Name</th>
+                                        <th className="px-6 py-3.5">Role ID</th>
+                                        <th className="px-6 py-3.5">Description</th>
+                                    </tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-100">
+                                    {filteredRoles.map((role) => {
+                                        const roleId = role.role_id ?? role.id;
+                                        const roleName = role.name || role.role_name || role.role || 'Unnamed role';
+
+                                        return (
+                                            <tr key={roleId ?? roleName} className="hover:bg-slate-50/25 transition-all">
+                                                <td className="px-6 py-3.5">
+                                                    <div className="flex items-center gap-3">
+                                                        <div className="w-8.5 h-8.5 rounded-lg bg-primary/5 flex items-center justify-center text-primary border border-primary/10">
+                                                            <ShieldCheck size={16} />
+                                                        </div>
+                                                        <span className="text-xs font-bold text-slate-800">{roleName}</span>
+                                                    </div>
+                                                </td>
+                                                <td className="px-6 py-3.5">
+                                                    <span className="font-mono text-xs text-slate-450 font-bold">
+                                                        {roleId ?? '—'}
+                                                    </span>
+                                                </td>
+                                                <td className="px-6 py-3.5">
+                                                    <span className="text-xs text-slate-600">
+                                                        {role.description || '—'}
+                                                    </span>
+                                                </td>
+                                            </tr>
+                                        );
+                                    })}
+                                    {filteredRoles.length === 0 && (
+                                        <tr>
+                                            <td colSpan={3} className="px-6 py-8 text-center text-xs font-medium text-slate-400">
+                                                {roles.length ? 'No roles match this filter.' : 'No roles available.'}
+                                            </td>
+                                        </tr>
+                                    )}
                                 </tbody>
                             </table>
                         </div>
@@ -804,6 +988,89 @@ const AdminManagementView = () => {
                                 className="rounded-lg bg-primary px-4 py-2 text-xs font-bold text-white hover:bg-primary/95 disabled:cursor-not-allowed disabled:opacity-60"
                             >
                                 {creatingUser ? 'Creating...' : 'Create account'}
+                            </button>
+                        </div>
+                    </form>
+                </div>
+            )}
+
+            {isCreateRoleOpen && (
+                <div
+                    className="fixed inset-0 z-30 flex items-start justify-center overflow-y-auto bg-slate-900/40 p-3 sm:p-4"
+                    onMouseDown={(event) => {
+                        if (event.target === event.currentTarget && !creatingRole) setIsCreateRoleOpen(false);
+                    }}
+                >
+                    <form
+                        onSubmit={handleCreateRole}
+                        role="dialog"
+                        aria-modal="true"
+                        aria-labelledby="create-role-title"
+                        className="my-3 w-full max-w-md rounded-xl bg-white p-4 shadow-xl sm:my-4 sm:p-6"
+                    >
+                        <h2 id="create-role-title" className="text-lg font-bold text-slate-800">
+                            Create workflow role
+                        </h2>
+                        <p className="mt-1 text-xs text-slate-500">
+                            Define a role and assign the permissions it grants.
+                        </p>
+                        <div className="mt-5 space-y-4">
+                            <label className="block space-y-1.5">
+                                <span className="text-xs font-semibold text-slate-600">Role name</span>
+                                <input
+                                    autoFocus
+                                    required
+                                    maxLength={100}
+                                    value={roleForm.role_name}
+                                    onChange={(event) => setRoleForm({ ...roleForm, role_name: event.target.value })}
+                                    className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/10"
+                                />
+                            </label>
+                            <label className="block space-y-1.5">
+                                <span className="text-xs font-semibold text-slate-600">Description</span>
+                                <textarea
+                                    required
+                                    rows={3}
+                                    maxLength={500}
+                                    value={roleForm.description}
+                                    onChange={(event) => setRoleForm({ ...roleForm, description: event.target.value })}
+                                    className="w-full resize-y rounded-lg border border-slate-200 px-3 py-2 text-sm focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/10"
+                                />
+                            </label>
+                            <label className="block space-y-1.5">
+                                <span className="text-xs font-semibold text-slate-600">Permission IDs</span>
+                                <input
+                                    inputMode="text"
+                                    placeholder="Optional: 1, 3, 5"
+                                    value={roleForm.permissionIds}
+                                    onChange={(event) => setRoleForm({ ...roleForm, permissionIds: event.target.value })}
+                                    className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/10"
+                                />
+                                <span className="block text-[11px] text-slate-400">
+                                    Optional. Enter permission IDs from the API catalogue, separated by commas.
+                                </span>
+                            </label>
+                        </div>
+                        {createRoleError && (
+                            <p role="alert" className="mt-4 rounded-lg bg-ruby/5 px-3 py-2 text-xs font-medium text-ruby">
+                                {createRoleError}
+                            </p>
+                        )}
+                        <div className="mt-6 flex justify-end gap-2">
+                            <button
+                                type="button"
+                                disabled={creatingRole}
+                                onClick={() => setIsCreateRoleOpen(false)}
+                                className="rounded-lg border border-slate-200 px-4 py-2 text-xs font-bold text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+                            >
+                                Cancel
+                            </button>
+                            <button
+                                type="submit"
+                                disabled={creatingRole}
+                                className="rounded-lg bg-primary px-4 py-2 text-xs font-bold text-white hover:bg-primary/95 disabled:cursor-not-allowed disabled:opacity-60"
+                            >
+                                {creatingRole ? 'Creating...' : 'Create role'}
                             </button>
                         </div>
                     </form>

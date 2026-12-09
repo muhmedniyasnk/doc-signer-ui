@@ -3,20 +3,45 @@ import { useNavigate } from 'react-router-dom';
 import { Upload, FileUp, Loader2, AlertTriangle, Clock, FileText, ArrowUpRight, RefreshCw } from 'lucide-react';
 import { docService } from '../services/docService';
 import UploadModal from '../components/UploadModal';
+import {
+    DOCUMENT_FILE_ACCEPT,
+    MAX_DOCUMENT_SIZE_BYTES,
+    isSupportedDocumentFile,
+} from '../utils/documentFormats';
+import { getUserRoles, hasRole } from '../utils/userRoles';
 
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 const DOCUMENT_REFRESH_INTERVAL_MS = 30 * 1000;
 
 const STAT_DEFS = [
-    { key: 'pendingSignature', label: 'Pending signature', dotClass: 'bg-amber-400' },
-    { key: 'pendingMine', label: 'Pending your signature', dotClass: 'bg-amber-400' },
     { key: 'draft', label: 'Draft', dotClass: 'bg-slate-300' },
+    { key: 'pendingAction', label: 'Pending review', dotClass: 'bg-amber-400' },
     { key: 'signed', label: 'Signed', dotClass: 'bg-emerald' },
 ];
 
 const HomeView = ({ currentUser }) => {
-    const canUpload = !['Reviewer', 'Approver'].includes(currentUser?.role);
-    const visibleStats = canUpload ? STAT_DEFS : STAT_DEFS.filter((stat) => stat.key !== 'draft');
+    const userRoles = getUserRoles(currentUser);
+    const hasAuthorRole = userRoles.includes('Author');
+    const hasReviewerRole = userRoles.includes('Reviewer');
+    const hasApproverRole = userRoles.includes('Approver');
+    const isAdmin = userRoles.includes('Admin');
+    const canUpload = hasAuthorRole || isAdmin;
+    const canSeePendingWork = hasReviewerRole || hasApproverRole;
+    const actionLabel = isAdmin
+        ? 'Active workflows'
+        : hasAuthorRole && (hasReviewerRole || hasApproverRole)
+            ? 'Pending workflow actions'
+            : hasReviewerRole && hasApproverRole
+                ? 'Pending review & approval'
+                : hasApproverRole
+                    ? 'Pending approval'
+                    : hasReviewerRole
+                        ? 'Pending review'
+                        : hasAuthorRole
+                            ? 'Awaiting review / approval'
+                            : 'Pending review / approval';
+    const visibleStats = (canUpload ? STAT_DEFS : STAT_DEFS.filter((stat) => stat.key !== 'draft'))
+        .map((stat) => stat.key === 'pendingAction' ? { ...stat, label: actionLabel } : stat);
     const [documents, setDocuments] = useState([]);
     const [loading, setLoading] = useState(true);
     const [refreshing, setRefreshing] = useState(false);
@@ -80,6 +105,7 @@ const HomeView = ({ currentUser }) => {
                 const stage = Number(doc.current_stage_id);
                 const expectedRole = expectedRoleByStage[stage];
                 if (!expectedRole || doc.status === 'DRAFT' || doc.status === 'CLOSED') return [];
+                if (!isAdmin && !hasRole(currentUser, expectedRole === 'reviewer' ? 'Reviewer' : 'Approver')) return [];
 
                 const signers = Array.isArray(doc.signers) ? doc.signers : [];
                 const signer = signers.find((item) => isCurrentUser(item.user_id));
@@ -107,7 +133,7 @@ const HomeView = ({ currentUser }) => {
                 }];
             })
             .sort((a, b) => b.pendingTimestamp - a.pendingTimestamp);
-    }, [documents, currentUser?.user_id, currentUser?.full_name]);
+    }, [documents, currentUser?.user_id, currentUser?.full_name, userRoles.join('|')]);
     const pendingWork = allPendingWork.slice(0, 5);
 
     // Active pending work is not limited by the 30-day summary window.
@@ -118,13 +144,23 @@ const HomeView = ({ currentUser }) => {
             return Number.isFinite(created) && created >= cutoff;
         });
 
-        const pendingSignature = documents.filter((doc) =>
-            isCurrentUser(doc.author_id) && [2, 3].includes(Number(doc.current_stage_id)) &&
-            doc.status !== 'CLOSED'
-        ).length;
         const draft = documents.filter((doc) =>
             doc.status === 'DRAFT' && isCurrentUser(doc.author_id)
         ).length;
+        const ownedPending = hasAuthorRole
+            ? documents.filter((doc) =>
+                isCurrentUser(doc.author_id) &&
+                [2, 3].includes(Number(doc.current_stage_id)) &&
+                doc.status !== 'CLOSED'
+            )
+            : [];
+        const pendingAction = isAdmin
+            ? documents.filter((doc) =>
+                [2, 3].includes(Number(doc.current_stage_id)) &&
+                doc.status !== 'DRAFT' &&
+                doc.status !== 'CLOSED'
+            ).length
+            : new Set([...allPendingWork, ...ownedPending].map((doc) => String(doc.doc_id))).size;
         const signed = recent.filter((doc) => {
             const signers = Array.isArray(doc.signers) ? doc.signers : [];
             return signers.some((signer) =>
@@ -132,8 +168,8 @@ const HomeView = ({ currentUser }) => {
             );
         }).length;
 
-        return { pendingSignature, pendingMine: allPendingWork.length, draft, signed };
-    }, [documents, allPendingWork, currentUser?.user_id]);
+        return { pendingAction, draft, signed };
+    }, [documents, allPendingWork, currentUser?.user_id, hasAuthorRole, isAdmin]);
 
     const formatPendingTime = (timestamp) => {
         if (!timestamp) return 'Time unavailable';
@@ -155,7 +191,19 @@ const HomeView = ({ currentUser }) => {
         event.preventDefault();
         setDragOver(false);
         const file = event.dataTransfer?.files?.[0];
-        openModal(file || null);
+        if (!file) {
+            openModal(null);
+            return;
+        }
+        if (!isSupportedDocumentFile(file)) {
+            alert('Unsupported file format. Choose PDF, DOC, DOCX, or TXT.');
+            return;
+        }
+        if (file.size > MAX_DOCUMENT_SIZE_BYTES) {
+            alert('The document exceeds the 25MB size limit.');
+            return;
+        }
+        openModal(file);
     };
 
     return (
@@ -177,11 +225,19 @@ const HomeView = ({ currentUser }) => {
                 <input
                     ref={fileInputRef}
                     type="file"
-                    accept=".doc,.docx,.pdf"
+                    accept={DOCUMENT_FILE_ACCEPT}
                     className="hidden"
                     onChange={(e) => {
                         const file = e.target.files?.[0];
-                        if (file) openModal(file);
+                    if (file) {
+                        if (!isSupportedDocumentFile(file)) {
+                            alert('Unsupported file format. Choose PDF, DOC, DOCX, or TXT.');
+                        } else if (file.size > MAX_DOCUMENT_SIZE_BYTES) {
+                            alert('The document exceeds the 25MB size limit.');
+                        } else {
+                            openModal(file);
+                        }
+                    }
                         e.target.value = '';
                     }}
                 />
@@ -217,7 +273,7 @@ const HomeView = ({ currentUser }) => {
                 </div>
 
                 {/* Summary cards */}
-                <div className={`grid grid-cols-2 ${canUpload ? 'lg:grid-cols-4' : 'lg:grid-cols-3'} gap-4`}>
+                <div className={`grid grid-cols-2 ${visibleStats.length >= 3 ? 'lg:grid-cols-3' : 'lg:grid-cols-2'} gap-4`}>
                     {visibleStats.map((stat) => (
                         <div
                             key={stat.key}
@@ -249,15 +305,21 @@ const HomeView = ({ currentUser }) => {
                     </div>
                 )}
 
-                {!canUpload && (
+                {canSeePendingWork && (
                     <section className="rounded-2xl border border-slate-100 bg-white shadow-sm overflow-hidden">
                         <div className="flex items-center justify-between gap-4 border-b border-slate-100 px-6 py-5">
                             <div>
                                 <h2 className="text-base font-bold text-slate-800">Latest work waiting for you</h2>
-                                <p className="mt-1 text-xs text-slate-500">Your newest pending documents appear here.</p>
+                                <p className="mt-1 text-xs text-slate-500">
+                                    {hasReviewerRole && hasApproverRole
+                                        ? 'Your newest review and approval tasks appear here.'
+                                        : hasApproverRole
+                                            ? 'Your newest approval tasks appear here.'
+                                            : 'Your newest review tasks appear here.'}
+                                </p>
                             </div>
                             <span className="rounded-full bg-primary/10 px-2.5 py-1 text-xs font-bold text-primary">
-                                {loading ? '…' : stats.pendingMine} pending
+                                {loading ? '…' : stats.pendingAction} pending
                             </span>
                         </div>
                         {pendingWork.length > 0 ? (
@@ -324,7 +386,7 @@ const HomeView = ({ currentUser }) => {
                     </div>
                     <p className="text-sm font-bold text-slate-600">Drop documents here to get signed</p>
                     <p className="text-[11px] text-slate-400 font-medium mt-1">
-                        or browse from your computer (.docx, .pdf)
+                        or browse from your computer (.pdf, .doc, .docx, .txt)
                     </p>
                     <span className="mt-5 inline-flex items-center gap-2 rounded-lg bg-primary px-5 py-2.5 text-sm font-bold text-white shadow-sm hover:bg-primary/95 transition-colors">
                         <Upload size={16} /> Upload

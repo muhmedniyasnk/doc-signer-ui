@@ -43,21 +43,36 @@ const withDraftStore = async (mode, action) => {
 
 export const draftService = {
     save(draft) {
-        return withDraftStore('readwrite', (store) => store.put(draft));
+        return withDraftStore('readwrite', (store) => store.put({
+            ...draft,
+            doc_id: String(draft.doc_id),
+        }));
     },
 
     async get(id) {
         const database = await openDraftDatabase();
         return new Promise((resolve, reject) => {
-            const request = database.transaction(STORE_NAME, 'readonly').objectStore(STORE_NAME).get(id);
-            request.onsuccess = () => {
-                database.close();
-                resolve(request.result || null);
+            const store = database.transaction(STORE_NAME, 'readonly').objectStore(STORE_NAME);
+            const keys = [id];
+            if (typeof id === 'string' && /^\d+$/.test(id)) keys.push(Number(id));
+            else if (typeof id === 'number') keys.push(String(id));
+
+            const getByKey = (index) => {
+                const request = store.get(keys[index]);
+                request.onsuccess = () => {
+                    if (request.result || index === keys.length - 1) {
+                        database.close();
+                        resolve(request.result || null);
+                    } else {
+                        getByKey(index + 1);
+                    }
+                };
+                request.onerror = () => {
+                    database.close();
+                    reject(request.error || new Error('Could not load local draft.'));
+                };
             };
-            request.onerror = () => {
-                database.close();
-                reject(request.error || new Error('Could not load local draft.'));
-            };
+            getByKey(0);
         });
     },
 
@@ -77,6 +92,11 @@ export const draftService = {
     },
 
     delete(id) {
-        return withDraftStore('readwrite', (store) => store.delete(id));
+        return withDraftStore('readwrite', (store) => {
+            const request = store.delete(id);
+            if (typeof id === 'string' && /^\d+$/.test(id)) store.delete(Number(id));
+            else if (typeof id === 'number') store.delete(String(id));
+            return request;
+        });
     },
 };

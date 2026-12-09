@@ -2,6 +2,12 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { MousePointer2, GripVertical, X, Loader2, AlertTriangle, ChevronLeft, ChevronRight } from 'lucide-react';
 import { cn } from './CommonUI';
 import { useDocxPage } from '../utils/useDocxPage';
+import { usePdfPage } from '../utils/usePdfPage';
+import { isDocxFile, isPdfFile } from '../utils/documentFormats';
+import {
+    SIGNATURE_BOX_WIDTH_PX,
+    SIGNATURE_BOX_HEIGHT_PX,
+} from '../utils/signerColors';
 
 const clamp = (value, min, max) => Math.min(Math.max(value, min), max);
 const MAX_SCALE = 1.25;
@@ -20,10 +26,22 @@ const DocxPageBody = ({ page }) => {
     return <div ref={attachDocxPage} className="h-full w-full overflow-hidden" />;
 };
 
+const PdfPageBody = ({ page }) => {
+    return (
+        <img
+            src={page.imageUrl}
+            alt="PDF document page"
+            draggable="false"
+            className="block h-full w-full object-fill"
+        />
+    );
+};
+
 const SignPlacementCanvas = ({
     title,
     sourceLabel,
     file = null,
+    previewUrl = '',
     boxes = [],
     onMove,
     onRemove,
@@ -42,11 +60,12 @@ const SignPlacementCanvas = ({
     const [draggingKey, setDraggingKey] = useState(null);
     const [internalPage, setInternalPage] = useState(1);
     // Parse the real .docx once per file so the placement step mirrors the document.
-    const docx = useDocxPage(file);
+    const docx = useDocxPage(isDocxFile(file) ? file : null);
+    const pdf = usePdfPage(isPdfFile(file) ? file : null);
     const [viewportWidth, setViewportWidth] = useState(0);
 
     const isControlled = typeof onPageChange === 'function';
-    const pageCount = docx.pageCount || 1;
+    const pageCount = isPdfFile(file) ? (pdf.pageCount || 1) : (docx.pageCount || 1);
     const currentPage = clamp(isControlled ? activePage : internalPage, 1, pageCount);
 
     const setPage = useCallback(
@@ -77,18 +96,18 @@ const SignPlacementCanvas = ({
     }, []);
 
     const pagePad = compact ? 12 : 20;
-    const isReady = docx.status === 'ready' && docx.pageCount > 0;
+    const isPdf = isPdfFile(file);
+    const renderedDocument = isPdf ? pdf : docx;
+    const isReady = renderedDocument.status === 'ready' && renderedDocument.pageCount > 0;
     const pageScales = useMemo(() => {
         if (!isReady || !viewportWidth) return [];
-        return docx.pages.map((page) =>
+        return renderedDocument.pages.map((page) =>
             Math.min((viewportWidth - pagePad * 2) / page.pageSize.width, MAX_SCALE)
         );
-    }, [isReady, docx.pages, viewportWidth, pagePad]);
+    }, [isReady, renderedDocument.pages, viewportWidth, pagePad]);
 
-    const boxWidth = isReady
-        ? (compact ? 'min(120px, 34%)' : 'min(150px, 32%)')
-        : (compact ? 'min(136px, 36%)' : 'min(170px, 38%)');
-    const boxHeight = isReady ? (compact ? 40 : 54) : (compact ? 42 : 58);
+    const boxWidth = `min(${SIGNATURE_BOX_WIDTH_PX}px, 34%)`;
+    const boxHeight = SIGNATURE_BOX_HEIGHT_PX;
 
     const scrollToPage = useCallback((pageNumber, behavior = 'smooth') => {
         const viewport = viewportRef.current;
@@ -141,7 +160,7 @@ const SignPlacementCanvas = ({
             viewport.removeEventListener('scroll', handleScroll);
             if (frame !== null) window.cancelAnimationFrame(frame);
         };
-    }, [isReady, setPage, docx.pageCount]);
+    }, [isReady, setPage, renderedDocument.pageCount]);
 
     // Bring the active page into view when it is changed from outside the canvas
     // (for example by clicking an already-placed stakeholder).
@@ -310,7 +329,7 @@ const SignPlacementCanvas = ({
                         className="absolute -top-2 left-2 rounded px-1.5 py-[1px] text-[7px] font-black uppercase tracking-widest text-white shadow-sm"
                         style={{ backgroundColor: box.color }}
                     >
-                        {box.role === 'Approver' ? 'Approver' : 'Reviewer'}
+                        {box.role || 'Signer'}
                     </span>
 
                     {interactive && onRemove && (
@@ -360,7 +379,7 @@ const SignPlacementCanvas = ({
             </div>
         ) : null;
 
-    const toolbar = isReady && docx.pageCount > 1 ? (
+    const toolbar = isReady && renderedDocument.pageCount > 1 ? (
         <div className="sticky top-0 z-40 flex items-center justify-between gap-3 border-b border-slate-200/80 bg-white/95 px-3 py-2 backdrop-blur-sm">
             <span className="truncate text-[8px] font-black uppercase tracking-[0.16em] text-slate-400">
                 {pageCount} pages · place on page {currentPage}
@@ -393,8 +412,16 @@ const SignPlacementCanvas = ({
 
     const staticPage = (
         <div data-docx-page className="absolute inset-0">
+            {previewUrl && (
+                <iframe
+                    src={previewUrl}
+                    title={`${title || 'Document'} preview`}
+                    tabIndex={-1}
+                    className="absolute inset-0 h-full w-full border-0 bg-white"
+                />
+            )}
             {/* Static page artwork (used when there is no local .docx to render) */}
-            <div className="absolute inset-0 flex flex-col p-5 sm:p-6 pointer-events-none">
+            <div className={cn('absolute inset-0 flex flex-col p-5 sm:p-6 pointer-events-none', previewUrl && 'hidden')}>
                 <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-2">
                     <span className="text-[7px] font-black uppercase tracking-[0.18em] text-slate-400">
                         Document · Page 1
@@ -466,7 +493,7 @@ const SignPlacementCanvas = ({
             {renderEmptyState(1)}
             {renderBoxes(1)}
 
-            {file && docx.status === 'loading' && (
+            {file && renderedDocument.status === 'loading' && (
                 <div className="absolute inset-0 z-40 flex flex-col items-center justify-center gap-2 bg-white/80 backdrop-blur-[1px]">
                     <Loader2 size={22} className="animate-spin text-primary" />
                     <p className="text-[10px] font-black uppercase tracking-widest text-slate-500">
@@ -476,10 +503,10 @@ const SignPlacementCanvas = ({
                 </div>
             )}
 
-            {file && docx.status === 'error' && (
+            {file && renderedDocument.status === 'error' && (
                 <div className="absolute left-2 top-2 z-40 flex items-center gap-1.5 rounded-md border border-amber-200 bg-amber-50/95 px-2 py-1 text-[9px] font-bold text-amber-700 shadow-sm">
                     <AlertTriangle size={11} className="shrink-0" />
-                    Could not render this .docx — using page outline
+                    Could not render this document — using page outline
                 </div>
             )}
         </div>
@@ -487,7 +514,7 @@ const SignPlacementCanvas = ({
 
     const realPages = isReady ? (
         <div className="flex flex-col items-center gap-4 px-3 pb-4 pt-3">
-            {docx.pages.map((page, index) => {
+            {renderedDocument.pages.map((page, index) => {
                 const pageNumber = index + 1;
                 const scale = pageScales[index] || 0;
                 const width = Math.round(page.pageSize.width * scale);
@@ -514,14 +541,14 @@ const SignPlacementCanvas = ({
                                 transform: `scale(${scale || 0.0001})`,
                             }}
                         >
-                            <DocxPageBody page={page} />
+                            {isPdf ? <PdfPageBody page={page} /> : <DocxPageBody page={page} />}
                         </div>
 
                         <div className={cn('absolute inset-0 z-10', interactive && 'select-none')}>
                             {renderEmptyState(pageNumber)}
                             {renderBoxes(pageNumber)}
                             <span className="pointer-events-none absolute bottom-2 right-2 z-30 rounded bg-slate-900/60 px-1.5 py-0.5 text-[8px] font-bold uppercase tracking-wider text-white">
-                                Page {pageNumber} of {docx.pageCount}
+                                Page {pageNumber} of {renderedDocument.pageCount}
                             </span>
                         </div>
                     </div>
@@ -540,7 +567,7 @@ const SignPlacementCanvas = ({
                 className
             )}
         >
-            {docx.css && <style>{docx.css}</style>}
+            {!isPdf && docx.css && <style>{docx.css}</style>}
             {toolbar}
             {isReady ? realPages : staticPage}
         </div>

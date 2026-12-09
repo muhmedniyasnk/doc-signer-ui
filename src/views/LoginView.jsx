@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { ShieldCheck, Eye, EyeOff, LogIn, Lock, Mail, ChevronRight } from 'lucide-react';
+import ThemeToggle from '../components/ThemeToggle';
 
 // Temp credential cards (mirrored from DB seed)
 const DEMO_USERS = [
@@ -30,7 +31,7 @@ const ROLE_META = {
     Admin:    { color: 'rose',   label: 'Admin',        icon: '⚙️',  desc: 'Full system access and user management' },
 };
 
-const LoginView = ({ onLogin }) => {
+const LoginView = ({ onLogin, theme, onToggleTheme }) => {
     const [email, setEmail]       = useState('');
     const [password, setPassword] = useState('');
     const [showPass, setShowPass] = useState(false);
@@ -84,7 +85,8 @@ const LoginView = ({ onLogin }) => {
     };
 
     return (
-        <div className="min-h-screen bg-slate-950 flex items-center justify-center p-6 relative overflow-hidden select-none">
+        <div className="login-screen min-h-screen bg-slate-950 flex items-center justify-center p-6 relative overflow-hidden select-none">
+            <ThemeToggle theme={theme} onToggle={onToggleTheme} className="absolute right-6 top-6 z-20" />
             {/* Ambient Background Glows */}
             <div className="absolute top-[-10%] left-[-10%] w-[50%] h-[50%] bg-[#1D76D2]/10 rounded-full blur-[120px] pointer-events-none" />
             <div className="absolute bottom-[-10%] right-[-10%] w-[50%] h-[50%] bg-[#009688]/10 rounded-full blur-[120px] pointer-events-none" />
